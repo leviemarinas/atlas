@@ -4046,3 +4046,34 @@ fieldset.field-switch.off input:not([type="checkbox"]):not([type="radio"]), fiel
 .dm-link-tip b { display: block; font-weight: 600; color: #6b6478; }
 .dm-link-tip > span { display: block; }
 .dm-link:hover .dm-link-tip, .dm-link:focus .dm-link-tip { display: block; }
+
+/* Chip field (Employee Record › Multi-Currency): one box holding the picked chips, like Atlas */
+.chip-box { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 40px; padding: 5px 8px; border: 1px solid var(--line, #d9d4e0); border-radius: 8px; background: #fff; }
+.chip-box-chip { display: inline-flex; align-items: center; gap: 8px; padding: 3px 8px; border-radius: 4px; background: #e9e9ee; color: #2c2738; font-size: 13px; line-height: 1.4; }
+.chip-box-chip button { border: 0; background: transparent; padding: 0; cursor: pointer; color: #4a4558; font-size: 14px; line-height: 1; }
+.chip-box select { flex: 1 1 40px; min-width: 40px; width: auto; border: 0 !important; box-shadow: none !important; background-color: transparent; padding: 4px 24px 4px 2px; height: auto; min-height: 0; }
+.profile-field-grid > label.wide-field { grid-column: span 2; }
+.chip-box { margin-top: 5px; }
+@media (max-width: 760px) { .profile-field-grid > label.wide-field { grid-column: auto; } }
+
+/* Fixed Earnings › Split per Currency: one input per currency of the employee's Multi-Currency */
+.currency-split { display: grid; gap: 6px; margin-top: 5px; }
+.currency-split-row { display: grid; grid-template-columns: minmax(0, 1fr) 150px; align-items: center; gap: 10px; font-weight: 400; }
+.currency-split-input { display: flex; align-items: center; gap: 6px; }
+.currency-split-input input { margin-top: 0 !important; }
+.currency-split-input em { font-style: normal; color: #6b6478; }
+.currency-split .field-hint.currency-split-off { color: #b3261e; font-weight: 600; }
+.employee-form-grid > label.ef-currencySplit { grid-column: 1 / -1; }
+.ef-currencySplit .currency-split { max-width: 520px; }
+.employee-form-grid > label.ef-multiCurrencyHeading { grid-column: 1 / -1; margin-top: 6px; padding-top: 12px; border-top: 1px solid #ece8f1; color: #2c2738; font-size: 14px; font-weight: 600; }
+.employee-table-tools .filter-blank { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: #504958; white-space: nowrap; }
+
+/* Company Rules (Atlas), 30 Nov 2026 */
+.company-rule-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.company-rule-list li { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border, #e5e7eb); }
+.company-rule-list li:last-child { border-bottom: 0; }
+.company-rule-body { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.company-rule-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.company-rule-row select, .company-rule-number input { max-width: 260px; }
+.company-rule-number { display: inline-flex; align-items: center; gap: 6px; }
+.company-rule-switch span { white-space: pre-line; }

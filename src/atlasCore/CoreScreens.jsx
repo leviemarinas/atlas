@@ -14,18 +14,18 @@ import { formatUs, todayIso } from './dates.js';
 import { ticketingConfiguration } from './SettingsScreens.jsx';
 import {
   calendarEvents, companyOffboardingDocuments, employeeChargeCodes, happinessMeter, holidays, navigationConfiguration,
-  notificationConfiguration, onboardingChecklist, onboardingDocuments, payrollPayout, payrollProcessCalendar,
+  notificationConfiguration, notifications, onboardingChecklist, onboardingDocuments, payrollPayout, payrollProcessCalendar,
   roleManagement, statutoryDeadline, timekeepingCalendar, userManagement, wellnessArticles, wellnessEvents,
 } from './coreScreens.js';
 
 const tab = (key, label, definition) => ({ key, label, definition });
 
 export const CalendarSettingsScreen = props => <AtlasPage {...props} title="Calendar Settings" breadcrumb="Core / Company Configuration / Calendar" guideKey="Calendar Settings" tabs={[tab('payout', 'Payroll Payout', payrollPayout), tab('process', 'Payroll Process Calendar', payrollProcessCalendar), tab('timekeeping', 'Timekeeping', timekeepingCalendar), tab('events', 'Events', calendarEvents), tab('holidays', 'Holidays', holidays), tab('statutory', 'Statutory Deadline', statutoryDeadline)]} />;
-export const EmployeeOnboardingScreen = props => <AtlasPage {...props} title="People Preboarding" breadcrumb="Core / Company Configuration / People Preboarding" guideKey="Employee Onboarding" tabs={[tab('document', 'Document', onboardingDocuments), tab('checklist', 'Onboarding Checklist', onboardingChecklist)]} />;
+export const EmployeeOnboardingScreen = props => <AtlasPage {...props} title="Employee Onboarding" breadcrumb="Core / Company Configuration / Employee Onboarding" guideKey="Employee Onboarding" tabs={[tab('document', 'Document', onboardingDocuments), tab('checklist', 'Onboarding Checklist', onboardingChecklist)]} />;
 export const ChargeCodesScreen = props => <AtlasPage {...props} title="Employee Charge Codes" breadcrumb="Core / Company Configuration / Employee Charge Codes" tabs={[tab('codes', 'Employee Charge Codes', employeeChargeCodes)]} />;
 export const HappinessMeterScreen = props => <AtlasPage {...props} title="Happiness Meter" breadcrumb="Core / Company Configuration / Happiness Meter" guideKey="Happiness Meter" description="Rename the five moods employees choose from. The rate, color and emoji are fixed." tabs={[tab('moods', 'Happiness Meter', happinessMeter)]} />;
 export const WellnessEventsScreen = props => <AtlasPage {...props} title="Wellness and Events" breadcrumb="Core / Company Configuration / Wellness and Events" guideKey="Wellness and Events" description="New and edited content goes For Approval before it is published to employees." tabs={[{ key: 'articles', label: 'Articles', render: renderContent(wellnessArticles) }, { key: 'events', label: 'Events', render: renderContent(wellnessEvents) }]} />;
-export const NotificationsScreen = props => <AtlasPage {...props} title="Notifications" breadcrumb="Core / Company Configuration / Notifications" guideKey="Notifications" tabs={[tab('configuration', 'Notification Configuration', notificationConfiguration)]} />;
+export const NotificationsScreen = props => <AtlasPage {...props} title="Notifications" breadcrumb="Core / Company Configuration / Notifications" guideKey="Notifications" tabs={[tab('notifications', 'Notifications', notifications), tab('configuration', 'Notification Configuration', notificationConfiguration)]} />;
 export const NavigationConfigurationScreen = props => <AtlasPage {...props} title="Navigation Configuration" breadcrumb="Core / Navigation Configuration" description="Published Navigation Guides open as a welcome guide the first time a user opens that feature." tabs={[tab('navigation', 'Navigation Configuration', navigationConfiguration)]} />;
 export const AccessRightConfigurationScreen = props => <AtlasPage {...props} title="Access Right Configuration" breadcrumb="Core / Access Right Configuration" guideKey="Access Right Configuration" tabs={[tab('roles', 'Role Management', roleManagement), tab('users', 'User Management', userManagement)]} />;
 

@@ -747,8 +747,27 @@ function monthMatrix(year, month) {
   });
 }
 
-export function CalendarWorkspace({ data, onBack, onNotify }) {
+export function CalendarWorkspace({ data, setData, onBack, onNotify }) {
   const [cursor, setCursor] = useState({ year: 2026, month: 9 });
+  // Atlas HRM Calendar ▸ Add Event: Event Title, Event Type, All Day Event, Start and End Date/Time, Location, Description.
+  const [adding, setAdding] = useState(null);
+  const [addErrors, setAddErrors] = useState({});
+  function saveEvent() {
+    const errors = {};
+    if (!adding.title?.trim()) errors.title = 'Event Title is required.';
+    if (!adding.category) errors.category = 'Event Type is required.';
+    if (!adding.date) errors.date = 'Start Date is required.';
+    if (!adding.endDate) errors.endDate = 'End Date is required.';
+    if (!adding.allDay && !adding.startTime) errors.startTime = 'Start Time is required.';
+    if (!adding.allDay && !adding.endTime) errors.endTime = 'End Time is required.';
+    if (adding.date && adding.endDate && `${adding.endDate}${adding.allDay ? '' : adding.endTime || ''}` < `${adding.date}${adding.allDay ? '' : adding.startTime || ''}`) errors.endDate = 'The event cannot end before it starts.';
+    setAddErrors(errors);
+    if (Object.keys(errors).length) return;
+    const event = { id: `cal-${Date.now()}`, title: adding.title.trim(), category: adding.category, date: adding.date, endDate: adding.endDate, startTime: adding.allDay ? '' : adding.startTime, endTime: adding.allDay ? '' : adding.endTime, allDay: Boolean(adding.allDay), location: adding.location || '', remarks: adding.description || '', audience: 'All Employees' };
+    setData?.(current => ({ ...current, calendarEvents: [...(current.calendarEvents || []), event] }));
+    setAdding(null);
+    onNotify('Event added.');
+  }
   const [category, setCategory] = useState('all');
   const [openEvent, setOpenEvent] = useState(null);
   const [openDay, setOpenDay] = useState('');
@@ -787,6 +806,7 @@ export function CalendarWorkspace({ data, onBack, onNotify }) {
         <strong>{monthName}</strong>
       </div>
       <div className="hrm-calendar-actions">
+        {setData && <button type="button" className="hrm-btn primary" onClick={() => { setAddErrors({}); setAdding({ title: '', category: CALENDAR_CATEGORIES[0]?.key || '', allDay: false, date: '', startTime: '', endDate: '', endTime: '', location: '', description: '' }); }}>Add Event</button>}
         <button type="button" className="hrm-btn outline" onClick={() => setExporting(true)}><DownloadSimple size={15} /> Export</button>
       </div>
     </div>
@@ -834,6 +854,23 @@ export function CalendarWorkspace({ data, onBack, onNotify }) {
         { label: 'Employee Group', value: openEvent.audience },
         { label: 'Remarks', value: openEvent.remarks },
       ]} />
+    </Modal>}
+
+    {adding && <Modal title="Add Event" onClose={() => setAdding(null)} footer={<>
+      <button type="button" className="hrm-btn outline" onClick={() => setAdding(null)}>Cancel</button>
+      <button type="button" className="hrm-btn primary" onClick={saveEvent}>Save</button>
+    </>}>
+      <div className="hrm-form"><div className="hrm-form-grid">
+        <Field label="Event Title" required error={addErrors.title}><input value={adding.title} maxLength={100} onChange={event => setAdding({ ...adding, title: event.target.value })} placeholder="Input event title" /></Field>
+        <Field label="Event Type" required error={addErrors.category}><select value={adding.category} onChange={event => setAdding({ ...adding, category: event.target.value })}><option value="">Please select</option>{CALENDAR_CATEGORIES.map(entry => <option key={entry.key} value={entry.key}>{entry.label}</option>)}</select></Field>
+        <Field label="All Day Event"><label className="hrm-agree"><input type="checkbox" checked={adding.allDay} onChange={event => setAdding({ ...adding, allDay: event.target.checked })} /> <span>All day</span></label></Field>
+        <Field label="Start Date" required error={addErrors.date}><input type="date" value={adding.date} onChange={event => setAdding({ ...adding, date: event.target.value })} /></Field>
+        {!adding.allDay && <Field label="Start Time" required error={addErrors.startTime}><input type="time" value={adding.startTime} onChange={event => setAdding({ ...adding, startTime: event.target.value })} /></Field>}
+        <Field label="End Date" required error={addErrors.endDate}><input type="date" value={adding.endDate} onChange={event => setAdding({ ...adding, endDate: event.target.value })} /></Field>
+        {!adding.allDay && <Field label="End Time" required error={addErrors.endTime}><input type="time" value={adding.endTime} onChange={event => setAdding({ ...adding, endTime: event.target.value })} /></Field>}
+        <Field label="Location"><input value={adding.location} maxLength={150} onChange={event => setAdding({ ...adding, location: event.target.value })} placeholder="Input location" /></Field>
+        <Field label="Description"><textarea value={adding.description} maxLength={500} onChange={event => setAdding({ ...adding, description: event.target.value })} placeholder="Input description" /></Field>
+      </div></div>
     </Modal>}
 
     {exporting && <ExportCalendarModal onClose={() => setExporting(false)} onExport={(fileType, range) => {
@@ -1161,11 +1198,11 @@ const reportCatalog = [
   { key: 'earnings', label: 'Earnings Report', description: 'Basic pay, taxable and non-taxable earnings, bonuses and allowances per employee (HT187).' },
   { key: 'deductions', label: 'Deductions Report', description: 'Statutory and company deductions, loans and HDMF contributions per employee (HT188).' },
   { key: 'certifications', label: 'Certifications Report', description: 'Employee certificates, issuing bodies, release and expiry dates with validity status (HT189).' },
-  { key: 'leave', label: 'Leave Balances Report', description: 'Accrued, used, remaining, converted, and forfeited balances per leave type (HT146).' },
+  { key: 'leave', label: 'Leave Balance Ledger', description: 'Accrued, used, remaining, converted, and forfeited balances per leave type (HT146).' },
   { key: 'leave_conversion', label: 'Leave Conversion Report', description: 'Leave credits cashed out per employee and leave type, with conversion dates (HT192).' },
   { key: 'medical', label: 'Medical Profiles Report', description: 'Blood type, past and present conditions, findings and medical contacts (HT194).' },
   { key: 'compliance', label: 'Compliance Report', description: 'Statutory registration, contribution and filing compliance per employee (HT195).' },
-  { key: 'contracts', label: 'Employment Contracts Report', description: 'Contract documents per employee with author, effectivity and approval status (HT196).' },
+  { key: 'contracts', label: 'Employment Contract', description: 'Contract documents per employee with author, effectivity and approval status (HT196).' },
   { key: 'policies', label: 'Company Policies Report', description: 'Uploaded company policies with version, effectivity and publishing metadata (HT197).' },
   { key: 'mdo', label: 'Mandatory Day Off (MDO)', description: 'Earned, used, scheduled, and forfeited mandatory days off.' },
   { key: 'applications', label: 'Self-Service Applications', description: 'Status summary of all filed leaves, overtime, time adjustments, and requests (HT152).' },

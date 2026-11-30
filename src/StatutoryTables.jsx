@@ -34,6 +34,7 @@ import {
   Trash,
   ClockCounterClockwise,
   Database,
+  UserSwitch,
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
@@ -46,6 +47,9 @@ import { PayrollDashboard } from './PayrollDashboard.jsx';
 import { rejectUpload } from './uploadErrorLog.js';
 import { DateInput } from './DateInput.jsx';
 import { referenceRows } from './ReferenceTables.jsx';
+
+/** The benefit names a De Minimis threshold row can take: the active rows of Reference Table > De Minimis Benefits. */
+const deMinimisBenefitNames = () => referenceRows('de-minimis-benefits').filter(row => (row.status || 'Active') === 'Active').map(row => row.name).filter(Boolean);
 
 const STORAGE_KEY = STATUTORY_STORAGE_KEY;
 
@@ -221,6 +225,8 @@ export function SettingsHub({ onOpen, onOpenTax, onOpenReference, onOpenComputat
     { icon: Ticket, label: 'Ticketing Configuration', detail: 'Help topics, assigned e-mails and severity', handler: () => onOpenWorkspace('ticketingConfig') },
     { icon: Timer, label: 'Overtime Configuration', detail: 'Standard overtime codes and rates', handler: () => onOpenWorkspace('overtimeConfig') },
     { icon: Database, label: 'Company Databases', detail: 'Database per Atlas system for each company', handler: () => onOpenWorkspace('companyDatabases') },
+    { icon: Timer, label: 'Session Timeout', detail: 'Idle time and warning countdown before sign-out', handler: () => onOpenWorkspace('sessionTimeout') },
+    { icon: UserSwitch, label: 'Employee Carry-Over', detail: 'What a verified rehire brings over from the earlier record', handler: () => onOpenWorkspace('employeeCarryOver') },
     { icon: Compass, label: 'Navigation Configuration', detail: 'Welcome guides shown the first time a feature opens', handler: () => onOpenWorkspace('navigationConfig') },
     // Mockup additions beyond Atlas Core.
     { icon: Function, label: 'Standard Computation Library', detail: 'Controlled payroll formulas and test calculations', handler: onOpenComputationLibrary },
@@ -344,8 +350,10 @@ function AlignedEntryModal({ agency, row, isTaxGroup, onClose, onSave, readOnly 
 }
 
 /** The De Minimis ceiling setup and Annual Tax entry form, unchanged from the mockup. */
-function EntryModal({ agency, row, onClose, onSave, readOnly = false }) {
+function EntryModal({ agency, row, onClose, onSave, readOnly = false, taken = [] }) {
   const def = agencyDefinitions[agency];
+  // De Minimis: Benefit Name lists the reference table's benefits not yet in this version (and the row's own).
+  const optionsOf = (key, options) => (agency === 'deMinimis' && key === 'benefitName' ? deMinimisBenefitNames().filter(name => name === row?.benefitName || !taken.includes(name)) : options);
   const [draft, setDraft] = useState({ ...(def.taxType ? { taxType: def.taxType } : {}), ...row });
   const submit = event => {
     event.preventDefault();
@@ -358,7 +366,7 @@ function EntryModal({ agency, row, onClose, onSave, readOnly = false }) {
       <form onSubmit={submit}>
         <div className="statutory-entry-grid">
           {def.fields.map(([key, label, type, options]) => <label key={key}>{label}{!readOnly && <span className="required">*</span>}
-            {readOnly ? <strong>{fieldValue(agency, draft, key)}</strong> : type === 'locked' ? <input value={def.taxType || ''} disabled /> : type === 'select' ? <select required value={draft[key] || ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })}><option value="">Please select</option>{(options || []).map(option => <option key={option}>{option}</option>)}</select> : <input required type={type === 'text' ? 'text' : 'number'} step={type === 'text' ? undefined : '0.01'} min={type === 'text' ? undefined : '0'} value={draft[key] ?? ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })} />}
+            {readOnly ? <strong>{fieldValue(agency, draft, key)}</strong> : type === 'locked' ? <input value={def.taxType || ''} disabled /> : type === 'select' ? <select required value={draft[key] || ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })}><option value="">Please select</option>{(optionsOf(key, options) || []).map(option => <option key={option}>{option}</option>)}</select> : <input required type={type === 'text' ? 'text' : 'number'} step={type === 'text' ? undefined : '0.01'} min={type === 'text' ? undefined : '0'} value={draft[key] ?? ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })} />}
           </label>)}
         </div>
         {def.note && <p className="statutory-entry-note">{def.note}</p>}
@@ -623,6 +631,8 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
       if (overlap) { notify({ type: 'error', message: 'This bracket overlaps an existing compensation range in the same version.' }); return; }
     }
     if (agency === 'deMinimis' && Number(entry.ceiling || 0) < 0) { notify({ type: 'error', message: 'A De Minimis ceiling cannot be negative.' }); return; }
+    if (agency === 'deMinimis' && !deMinimisBenefitNames().includes(entry.benefitName)) { notify({ type: 'error', message: 'Pick the Benefit Name from Reference Table > De Minimis Benefits.' }); return; }
+    if (agency === 'deMinimis' && draft.rows.some(row => row.id !== entry.id && row.benefitName === entry.benefitName)) { notify({ type: 'error', message: `${entry.benefitName} is already in this version.` }); return; }
     const id = entry.id || Math.max(0, ...draft.rows.map(row => Number(row.id) || 0)) + 1;
     setDraft(previous => ({ ...previous, rows: entry.id ? previous.rows.map(row => row.id === entry.id ? { ...entry, id } : row) : [...previous.rows, { ...entry, id }] }));
     setEntryEditing(undefined);
@@ -753,7 +763,7 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
     {auditOpen && <AuditTrail versions={allVersions} def={def} onClose={() => setAuditOpen(false)} />}
     {entryEditing !== undefined && (aligned
       ? <AlignedEntryModal agency={agency} row={entryEditing} isTaxGroup={isTaxGroup} onClose={() => setEntryEditing(undefined)} onSave={saveAlignedEntry} />
-      : <EntryModal agency={agency} row={entryEditing} onClose={() => setEntryEditing(undefined)} onSave={saveEntry} />)}
+      : <EntryModal agency={agency} row={entryEditing} taken={(draft?.rows || []).map(row => row.benefitName).filter(Boolean)} onClose={() => setEntryEditing(undefined)} onSave={saveEntry} />)}
     {viewing && (aligned
       ? <AlignedEntryModal agency={agency} row={viewing} isTaxGroup={isTaxGroup} onClose={() => setViewing(null)} onSave={() => ''} readOnly />
       : <EntryModal agency={agency} row={viewing} onClose={() => setViewing(null)} onSave={() => {}} readOnly />)}

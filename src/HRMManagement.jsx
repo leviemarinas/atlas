@@ -61,7 +61,7 @@ import { approvalLogFor } from './hrmApplications.js';
 import { requestColumnValue } from './HRMSelfService.jsx';
 import { TeamValidationScreen, WellnessApprovalScreen } from './HRMTeamWellness.jsx';
 import { LeaveSummaryScreen } from './HRMLeaveSummary.jsx';
-import { REQUEST_PERMISSIONS, REQUEST_STATUSES } from './requestWorkflow.js';
+import { REQUEST_PERMISSIONS, REQUEST_STATUSES, REQUEST_TYPES } from './requestWorkflow.js';
 import { approveRequest, isActorAuthorizedForDecision, rejectRequest } from './requestService.js';
 import { applyRequestDecision, openClearanceForSeparation, openLoanScheduleForLoan, openQuitClaimForClearance } from './hrmPosting.js';
 import { downloadFile } from './fileDownload.js';
@@ -207,8 +207,10 @@ export function ManagementGroupHome({ groupKey, onOpenScreen }) {
  */
 function RequestApprovalScreen({ screen, requests, data, setData, actor, teamEmployeeIds, onBack, onRefresh, onNotify }) {
   const definition = applicationForScreen(screen);
+  // Atlas splits each request type into an Approval screen (decide what is pending) and a Management screen (see every request).
+  const isManagement = screen.mode === 'management';
   const table = useTableState();
-  const [statusTab, setStatusTab] = useState('Pending');
+  const [statusTab, setStatusTab] = useState(isManagement ? 'All' : 'Pending');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [decision, setDecision] = useState(null);
   const [approvalLog, setApprovalLog] = useState(null);
@@ -304,7 +306,7 @@ function RequestApprovalScreen({ screen, requests, data, setData, actor, teamEmp
         return formatCell(requestColumnValue(request, column), column.type);
       }}
       actions={request => [
-        ...(request.status === REQUEST_STATUSES.PENDING_APPROVAL ? [
+        ...(!isManagement && request.status === REQUEST_STATUSES.PENDING_APPROVAL ? [
           { kind: 'view', label: 'Approve', onSelect: () => { setDecision({ request, mode: 'approve' }); setRemarks(''); } },
           { kind: 'cancel', label: 'Reject', onSelect: () => { setDecision({ request, mode: 'reject' }); setRemarks(''); } },
         ] : []),
@@ -2169,6 +2171,12 @@ function CoeScreen({ screen, data, setData, actor, teamEmployeeIds, onBack, onNo
           statusDate: today(),
           actionedBy: actor.displayName || 'Mark Santos',
           approverRemarks,
+          ...(status === 'Approved' ? {
+            coeType,
+            coeFile: coeType === 'System-generated'
+              ? { name: `COE_${row.employeeCode}.docx`, size: '1.2MB', generated: true }
+              : uploadedFiles[0] || row.coeFile || null,
+          } : {}),
         };
       });
       return { ...current, coeRequests: rows };
@@ -2385,11 +2393,21 @@ function CoeScreen({ screen, data, setData, actor, teamEmployeeIds, onBack, onNo
       onClose={() => setApproving(null)}
       footer={<>
         <GhostButton onClick={() => setApproving(null)}>Cancel</GhostButton>
-        <button type="button" className="hrm-btn success" onClick={() => handleDecision('Approved')}>
+        <button type="button" className="hrm-btn success" onClick={() => { if (coeType === 'File Upload' && !uploadedFiles.length) { onNotify('Upload the COE file before approving.', 'bad'); return; } handleDecision('Approved'); }}>
           <CheckCircle size={15} weight="bold" /> Approve
         </button>
       </>}
     >
+      <fieldset className="hrm-radio-group" style={{ marginBottom: 16 }}>
+        <legend>COE Type <em aria-hidden="true">*</em></legend>
+        <div>
+          <label className="hrm-radio"><input type="radio" name="approveCoeType" checked={coeType === 'System-generated'} onChange={() => setCoeType('System-generated')} /><span>System-generated</span></label>
+          <label className="hrm-radio"><input type="radio" name="approveCoeType" checked={coeType === 'File Upload'} onChange={() => setCoeType('File Upload')} /><span>File Upload</span></label>
+        </div>
+      </fieldset>
+      {coeType === 'File Upload' && <div style={{ marginBottom: 16 }}><Field label="Upload COE" required hint="Supports .docx files. Maximum file size 2MB.">
+        <UploadArea files={uploadedFiles} onAdd={files => setUploadedFiles(files)} onRemove={() => setUploadedFiles([])} />
+      </Field></div>}
       <div className="hrm-form-grid" style={{ marginBottom: 16 }}>
         <Field label="Date Requested"><input value={formatDate(approving.dateRequested)} readOnly disabled /></Field>
         <Field label="Employee Name"><input value={approving.employeeName} readOnly disabled /></Field>
@@ -3028,12 +3046,60 @@ function OnboardingDocumentsApprovalScreen({ screen, data, setData, actor, teamE
   </div>;
 }
 
+/* ------------------------------------------------- Time Off Summary Report */
+
+/** Atlas's Time Off Approval summary report: each team member's time-off requests by status, with the hours approved. */
+function TimeOffSummaryScreen({ screen, requests, data, teamEmployeeIds, onBack, onNotify }) {
+  const table = useTableState();
+  const scope = new Set(teamEmployeeIds);
+  const hoursOf = details => {
+    const [sh, sm] = String(details.startTime || '').split(':').map(Number);
+    const [eh, em] = String(details.endTime || '').split(':').map(Number);
+    const perDay = Number.isFinite(sh) && Number.isFinite(eh) ? Math.max(0, (eh * 60 + (em || 0) - sh * 60 - (sm || 0)) / 60) : 0;
+    const start = details.effectiveDateStart ? new Date(`${details.effectiveDateStart}T00:00:00`) : null;
+    const end = details.effectiveDateEnd ? new Date(`${details.effectiveDateEnd}T00:00:00`) : start;
+    const days = start && end ? Math.max(1, Math.round((end - start) / 86400000) + 1) : 1;
+    return perDay * days;
+  };
+  const rows = useMemo(() => {
+    const byEmployee = new Map();
+    requests.filter(request => request.requestType === REQUEST_TYPES.TIME_OFF && scope.has(request.employeeId)).forEach(request => {
+      const employee = findEmployee(data, request.employeeId);
+      const row = byEmployee.get(request.employeeId) || { employeeId: request.employeeId, employeeCode: employee?.employeeCode || '', employeeName: employee?.name || request.employeeId, department: employee?.department || '', filed: 0, approved: 0, pending: 0, rejected: 0, approvedHours: 0 };
+      row.filed += 1;
+      const status = shortStatus(request.status);
+      if (status === 'Approved') { row.approved += 1; row.approvedHours += hoursOf(request.requestDetails || {}); }
+      else if (status === 'Rejected') row.rejected += 1;
+      else row.pending += 1;
+      byEmployee.set(request.employeeId, row);
+    });
+    return [...byEmployee.values()].map(row => ({ ...row, approvedHours: Math.round(row.approvedHours * 100) / 100 }))
+      .filter(row => !table.search || `${row.employeeCode} ${row.employeeName} ${row.department}`.toLowerCase().includes(table.search.toLowerCase()));
+  }, [requests, data, teamEmployeeIds, table.search]); // eslint-disable-line react-hooks/exhaustive-deps
+  const columns = [
+    { key: 'employeeCode', label: 'Employee Code' }, { key: 'employeeName', label: 'Employee Name' }, { key: 'department', label: 'Department' },
+    { key: 'filed', label: 'Requests Filed' }, { key: 'approved', label: 'Approved' }, { key: 'pending', label: 'Pending' }, { key: 'rejected', label: 'Rejected' }, { key: 'approvedHours', label: 'Approved Hours' },
+  ];
+  return <div className="hrm-ss-content">
+    <Breadcrumbs trail={[{ label: managementGroupByKey(screen.group)?.label, onClick: onBack }, { label: screen.title }]} />
+    <PageHeading title={screen.title} />
+    <div className="hrm-toolbar">
+      <div className="hrm-toolbar-left"><SearchInput value={table.search} onChange={table.setSearch} /></div>
+      <div className="hrm-toolbar-right">
+        <ExportMenu disabled={rows.length === 0} onExport={format => { downloadFile(`time-off-summary.${format === 'PDF' ? 'txt' : 'csv'}`, toCsv(columns.map(column => column.label), rows.map(row => columns.map(column => row[column.key]))), 'text/csv'); onNotify(`${screen.title} exported to ${format}.`); }} />
+      </div>
+    </div>
+    <DataTable columns={columns} rows={paginate(rows, table.page, table.pageSize)} total={rows.length} rowKey={row => row.employeeId} page={table.page} pageSize={table.pageSize} onPageChange={table.setPage} onPageSizeChange={table.setPageSize} empty="No time-off requests from your team yet." renderCell={(row, column) => row[column.key]} />
+  </div>;
+}
+
 /* -------------------------------------------------------------- dispatcher */
 
 export function ManagementScreen(props) {
   const screen = managementScreenByKey(props.screenKey);
   if (!screen) return null;
-  if (screen.kind === 'request') return <RequestApprovalScreen {...props} screen={screen} />;
+  if (screen.kind === 'request') return <RequestApprovalScreen key={screen.key} {...props} screen={screen} />;
+  if (screen.kind === 'time-off-summary') return <TimeOffSummaryScreen {...props} screen={screen} />;
   if (screen.kind === 'shift-assignment') return <ShiftAssignmentScreen {...props} screen={screen} />;
   if (screen.kind.startsWith('reimbursement')) return <ReimbursementScreen {...props} screen={screen} />;
   if (screen.kind.startsWith('cash-advance')) return <CashAdvanceScreen {...props} screen={screen} />;

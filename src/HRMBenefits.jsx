@@ -259,12 +259,12 @@ function SalaryInformationDetailScreen({ record, onBack, onNotify }) {
   const subTabs = [
     { key: 'basic-pay', label: 'Basic Pay' },
     { key: 'earnings', label: 'Earnings' },
-    { key: 'bonuses', label: '13th Month Pay and Bonuses' },
-    { key: 'statutory', label: 'Statutory Deductions' },
-    { key: 'company-deductions', label: 'Company Deductions' },
-    { key: 'loans', label: 'Loans' },
-    { key: 'hdmf', label: 'HDMF Contribution' },
     { key: 'variable-allowances', label: 'Variable Allowances' },
+    { key: 'bonuses', label: '13th Month Pay and Bonuses' },
+    { key: 'company-deductions', label: 'Company Deductions' },
+    { key: 'statutory', label: 'Statutory Deductions' },
+    { key: 'hdmf', label: 'HDMF Contribution' },
+    { key: 'loans', label: 'Loans' },
   ];
 
   function exportSubTab(format) {
@@ -692,7 +692,7 @@ function EmployeeBenefitDetailsScreen({ employeeBenefit, onBack, onNotify }) {
   const table = useTableState();
   const [drawerOpen, setDrawerOpen] = useState(false);
 
-  const statusTabs = ['All', 'Upcoming', 'Active', 'Expired'];
+  const statusTabs = ['All', 'Active', 'Expired', 'Upcoming'];
 
   const benefits = employeeBenefit.benefits || [];
 

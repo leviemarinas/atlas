@@ -1,7 +1,7 @@
 import { DateInput } from './DateInput.jsx';
 import { readPayrollRounding, roundTo } from './payrollRounding.js';
 import { entryProblems } from './configValidation.js';
-import { PAYROLL_SECTIONS, ROSTER_SECTIONS, basicPayPeriodProblems, basicPayUsage, masterfileRowsFromHrm, recordUsage, periodsForFrequency, masterfileRowsFromRoster, readEmployeePayrollStore, writeEmployeePayrollStore } from './employeePayrollBridge.js';
+import { PAYROLL_SECTIONS, ROSTER_SECTIONS, basicPayPeriodProblems, loanEndFromTerms, basicPayUsage, masterfileRowsFromHrm, recordUsage, periodsForFrequency, masterfileRowsFromRoster, readEmployeePayrollStore, writeEmployeePayrollStore } from './employeePayrollBridge.js';
 import { currentRoster, employeeRoster, YTD_AS_OF } from './employeeRoster.js';
 import { readHrmData } from './hrmData.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -48,23 +48,27 @@ import {
   EmployeeRecord,
   PersonalDetails,
   TimeOff,
+  currencyLabel,
+  currencySymbol,
+  employeeCurrencies,
 } from './EmployeeMasterfileModules';
+import { activeCurrencies } from './currencyReference.js';
 import { MASTERFILE_FIELD_DEFINITIONS } from './masterfileFieldDefinitions.js';
 import { RoleSwitch, useRole } from './RoleContext';
 import { AUDITED_SECTIONS, logEmployeeChange, readEmployeeChanges, recordChanges } from './employeeChangeLog.js';
 import { appendAuditEvent } from './companyRepository';
 import { chargeCodeNames, chargeCodeTypes } from './chargeCodeService';
-import { effectiveReferenceRow, referenceRows, referenceValues } from './ReferenceTables';
+import { effectiveReferenceRow, makeXlsxSheets, referenceRows, referenceValues } from './ReferenceTables';
 import { CONFIG_PAYMENT_MODES, DeMinimisLinkIcon, deMinimisLinks, frequencyOptions, migrateSchedule, readServiceConfiguration } from './serviceModules';
 import { MASTERFILE_STORAGE_KEY, coversEmployee, employeeDirectory, refreshEmployeeDirectory } from './applicabilityScope';
-import { deMinimisSplit } from './statutoryService';
-import { seedVersion } from './statutorySchedules.js';
+import { deMinimisSplit, effectiveVersion } from './statutoryService';
+import { deMinimisRules, seedVersion } from './statutorySchedules.js';
 import { readRegisterRows } from './OperationalWorkspaces';
 import { MWE_LOCALITY_ROWS, MWE_PLACE_FIELDS, mweChoices, mweLocalityChoices, mwePlaceName, mweRateOn, mweRegionHasClassification, withMwePlace } from './mweRates.js';
 import { BrandRail, Topbar } from './AppChrome';
 import { rejectUpload } from './uploadErrorLog.js';
 import { ImportDialog } from './ImportDialog';
-import { readTable, toCsvText, messagesByRow, downloadErrorWorkbook, downloadTemplate as downloadExcelTemplate } from './importFlow.js';
+import { XLSX_MIME, readTable, toCsvText, messagesByRow, downloadErrorWorkbook, downloadTemplate as downloadExcelTemplate } from './importFlow.js';
 
 const today = '2026-01-01';
 // Date Created is the actual date the entry is made (local calendar date), not the demo default above.
@@ -79,7 +83,9 @@ const SECTION_OPTIONAL = { loans: ['payItem', 'loanSource'], basicPay: [] };
 const SECTION_REQUIRED = {};
 // Start Year is picked from the years around today rather than typed.
 const START_YEARS = Array.from({ length: 16 }, (_, index) => String(new Date().getFullYear() - 5 + index));
-const isRequired = (section, [key, , type]) => type !== 'computed' && type !== 'status' && key !== 'dateCreated' && (!OPTIONAL_FIELDS.has(key) || (SECTION_REQUIRED[section.key] || []).includes(key)) && !(SECTION_OPTIONAL[section.key] || []).includes(key);
+// A Fixed Earning whose Earning Configuration is set to Auto-compute may be left without an amount: payroll works it out.
+const computesInPayroll = name => configured('earnings').some(item => item.name === name && item.autoCompute === 'Yes' && Boolean(item.computationBasis));
+const isRequired = (section, [key, , type], draft = {}) => !(section.key === 'earnings' && key === 'amount' && computesInPayroll(draft.name)) && type !== 'computed' && type !== 'status' && type !== 'heading' && key !== 'dateCreated' && (!OPTIONAL_FIELDS.has(key) || (SECTION_REQUIRED[section.key] || []).includes(key)) && !(SECTION_OPTIONAL[section.key] || []).includes(key);
 
 /** Active records of a company configuration register, for the entry forms that pick from it. */
 function configured(moduleKey) {
@@ -132,15 +138,23 @@ const sectionDefinitions = [
   },
   {
     key: 'earnings', title: 'Fixed Earnings', upload: true,
-    columns: [['dateCreated', 'Date Created'], ['code', 'Earning Code'], ['name', 'Earning Name'], ['dmLink', 'DM Link'], ['paymentMode', 'Payment Mode'], ['frequency', 'Frequency'], ['amount', 'Earnings Amount'], ['type', 'Earning Type'], ['taxability', 'Taxability'], ['classification', 'Non-taxable Classification'], ['cappedEarning', 'Capped Earning?'], ['cappedAmount', 'Capped Amount'], ['nonTaxableAmount', 'Non-Taxable'], ['taxableAmount', 'Taxable'], ['source', 'Source']],
+    columns: [['dateCreated', 'Date Created'], ['code', 'Earning Code'], ['name', 'Earning Name'], ['dmLink', 'DM Link'], ['paymentMode', 'Payment Mode'], ['frequency', 'Frequency'], ['currency', 'Currency'], ['amount', 'Earnings Amount'], ['type', 'Earning Type'], ['taxability', 'Taxability'], ['classification', 'Non-taxable Classification'], ['cappedEarning', 'Capped Earning?'], ['cappedAmount', 'Capped Amount'], ['nonTaxableAmount', 'Non-Taxable'], ['taxableAmount', 'Taxable'], ['deMinimisThreshold', 'De Minimis Threshold'], ['deMinimisBasis', 'Threshold Basis'], ['deMinimisUsed', 'Used Threshold'], ['deMinimisRemaining', 'Remaining Threshold'], ['source', 'Source']],
     // The earning is picked from Earning Configuration, so its code fills in; the frequency follows the payment mode.
     // Follows the approved Add Earnings screen. Picking the earning (Earning Code - Earning Name, searchable) fills in what applies to it
     // from Earning Configuration: taxability, classification, amount, frequency, dates and hold date. The code is kept with the entry.
     fields: [['dateCreated', 'Date Created', 'date'], ['name', 'Earning Name', 'earningpick'],
       // Payment Mode starts from the employee's masterfile and can be changed; Frequency is ticked from the periods that mode has.
-      ['paymentMode', 'Payment Mode', 'select', CONFIG_PAYMENT_MODES], ['frequency', 'Frequency', 'frequencychecks', draft => frequencyOptions(draft.paymentMode)], ['amount', 'Earning Amount', 'number'], ['type', 'Earning Type', 'computed'], ['taxability', 'Taxability', 'computed'], ['grossUp', 'Gross up this earning?', 'computed', null, draft => draft.taxability === 'Taxable'], ['classification', 'Non-taxable Classification', 'computed', null, draft => draft.taxability === 'Non-taxable'],
+      ['type', 'Earning Type', 'computed'], ['paymentMode', 'Payment Mode', 'select', CONFIG_PAYMENT_MODES], ['frequency', 'Frequency', 'frequencychecks', draft => frequencyOptions(draft.paymentMode)],
+      // Currency follows the employee's Multi-Currency (Employee Record). With one currency it fills in; with more, the earning is
+      // split by Percentage or Amount, with one input per currency.
+      ['currency', 'Currency', 'computed', null, draft => !((draft.currencies || []).length > 1)], ['multiCurrencyHeading', 'Multi-currency Details', 'heading', null, draft => (draft.currencies || []).length > 1], ['splitBy', 'Split by', 'select', ['Percentage', 'Amount'], draft => (draft.currencies || []).length > 1],
+      ['amount', 'Earning Amount', 'number', null, draft => !((draft.currencies || []).length > 1 && draft.splitBy === 'Amount')],
+      ['currencySplit', 'Split per Currency', 'currencysplit', null, draft => (draft.currencies || []).length > 1], ['taxability', 'Taxability', 'computed'], ['grossUp', 'Gross up this earning?', 'computed', null, draft => draft.taxability === 'Taxable'], ['classification', 'Non-taxable Classification', 'computed', null, draft => draft.taxability === 'Non-taxable'],
       // De Minimis: the earning that takes the excess once the threshold is used up, as set in Earning Configuration.
-      ['deMinimisAdjustment', 'Adjustment after Threshold', 'computed', null, draft => draft.classification === 'De Minimis'], ['cappedEarning', 'Capped Earning?', 'computed'], ['cappedAmount', 'Capped Amount', 'number', null, draft => draft.cappedEarning === 'Yes'], ['effectiveDate', 'Effectivity Date', 'date'], ['start', 'Start', 'monthyear'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['end', 'End', 'monthyear'], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['holdStatus', 'Effective Status', 'status', () => 'On hold: this earning will not be released until the Hold Date is removed. Once removed, it will be released retroactively in the payroll transaction.', draft => Boolean(draft.holdDate)], ['remarks', 'Remarks', 'textarea']],
+      ['deMinimisAdjustment', 'Adjustment after Threshold', 'computed', null, draft => draft.classification === 'De Minimis'],
+      // From the De Minimis Benefit in Earning Configuration; Used and Remaining appear once a payroll transaction has paid this earning.
+      ['deMinimisThreshold', 'De Minimis Threshold', 'computed', null, draft => draft.classification === 'De Minimis'], ['deMinimisBasis', 'Threshold Basis', 'computed', null, draft => draft.classification === 'De Minimis'],
+      ['deMinimisUsed', 'Used Threshold', 'computed', null, draft => draft.classification === 'De Minimis' && draft.deMinimisPaid], ['deMinimisRemaining', 'Remaining Threshold', 'computed', null, draft => draft.classification === 'De Minimis' && draft.deMinimisPaid], ['cappedEarning', 'Capped Earning?', 'computed'], ['cappedAmount', 'Capped Amount', 'number', null, draft => draft.cappedEarning === 'Yes'], ['effectiveDate', 'Effectivity Date', 'date'], ['start', 'Start', 'monthyear'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['end', 'End', 'monthyear'], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['holdStatus', 'Effective Status', 'status', () => 'On hold: this earning will not be released until the Hold Date is removed. Once removed, it is paid again from that payroll on (the current one if it is still open); the held periods are not paid retroactively.', draft => Boolean(draft.holdDate)], ['remarks', 'Remarks', 'textarea']],
     rows: [
       { dateCreated: '01/01/2026', code: 'EXA-001', name: 'Salary', amount: '50000', frequency: 'Semi-monthly', taxability: 'Taxable', classification: 'Taxable' },
       { dateCreated: '01/01/2026', code: 'EXA-002', name: 'Lecture Fee', amount: '7500', frequency: 'One-time', taxability: 'Non-taxable', classification: 'Non-Taxable' },
@@ -155,7 +169,7 @@ const sectionDefinitions = [
     // Follows the approved Add Bonus screen: Name (Bonus Code - Bonus Name, searchable), Type, Taxability and Amount. Picking the bonus fills the
     // rest from Bonus Configuration; the release month, schedule and thresholds an entry also carries are kept with it and are not asked again.
     // The same fields as Fixed Earnings; picking the bonus fills Bonus Type, Taxability, Capped Earning?, Frequency, the dates and the Hold Date from Bonus Configuration.
-    fields: [['dateCreated', 'Date Created', 'date'], ['name', 'Bonus Name', 'bonuspick'], ['paymentMode', 'Frequency', 'select', CONFIG_PAYMENT_MODES], ['amount', 'Amount', 'number'], ['type', 'Bonus Type', 'computed'], ['taxability', 'Taxability', 'computed'], ['cappedEarning', 'Capped Earning?', 'computed'], ['cappedAmount', 'Capped Amount', 'number', null, draft => draft.cappedEarning === 'Yes'], ['effectiveDate', 'Effectivity Date', 'date'], ['start', 'Start', 'monthyear'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['end', 'End', 'monthyear'], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['holdStatus', 'Effective Status', 'status', () => 'On hold: this bonus will not be released until the Hold Date is removed. Once removed, it will be released retroactively in the payroll transaction.', draft => Boolean(draft.holdDate)], ['remarks', 'Remarks', 'textarea']],
+    fields: [['dateCreated', 'Date Created', 'date'], ['name', 'Bonus Name', 'bonuspick'], ['paymentMode', 'Frequency', 'select', CONFIG_PAYMENT_MODES], ['amount', 'Amount', 'number'], ['type', 'Bonus Type', 'computed'], ['taxability', 'Taxability', 'computed'], ['cappedEarning', 'Capped Earning?', 'computed'], ['cappedAmount', 'Capped Amount', 'number', null, draft => draft.cappedEarning === 'Yes'], ['effectiveDate', 'Effectivity Date', 'date'], ['start', 'Start', 'monthyear'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['end', 'End', 'monthyear'], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['holdStatus', 'Effective Status', 'status', () => 'On hold: this bonus will not be released until the Hold Date is removed. Once removed, it is paid again from that payroll on (the current one if it is still open); the held periods are not paid retroactively.', draft => Boolean(draft.holdDate)], ['remarks', 'Remarks', 'textarea']],
     rows: [{ name: '13th Month Pay', type: '13th Month Pay', amount: '50000' }, { name: 'Performance Bonus', type: 'Performance Bonus', amount: '10000' }],
   },
   {
@@ -317,6 +331,8 @@ function MonthYearField({ fieldKey, label, value, onChange, required, notBefore 
 
 function InputField({ field, value, onChange, draft = {}, required = true }) {
   const [key, label, type = 'text', options = []] = field;
+  // A section heading inside the form (its text is the label); no input.
+  if (type === 'heading') return null;
   if (type === 'earningpick') return <EarningPicker value={value} onChange={onChange} required={required} />;
   if (type === 'bonuspick') return <EarningPicker value={value} onChange={onChange} required={required} moduleKey="bonuses" noun="bonus" />;
   // Options may be a function so a field can be sourced from another module's
@@ -340,6 +356,16 @@ function InputField({ field, value, onChange, draft = {}, required = true }) {
     };
     return <div className="radio-group frequency-checks" role="group" aria-label={label}>{sourced.map(item => <label key={item}><input type="checkbox" checked={single || (item === 'Every Payroll' ? !namedPicked.length : namedPicked.includes(item))} disabled={single || (item === 'Every Payroll' && namedPicked.length > 0)} onChange={() => toggle(item)} /> {item}</label>)}</div>;
   }
+  // One input per currency of the employee's Multi-Currency: a percentage of the Earning Amount, or an amount in that currency.
+  if (type === 'currencysplit') {
+    const split = value && typeof value === 'object' ? value : {};
+    const percent = draft.splitBy !== 'Amount';
+    const total = (draft.currencies || []).reduce((sum, item) => sum + Number(split[item] || 0), 0);
+    return <div className="currency-split">
+      {(draft.currencies || []).map(item => <div key={item} className="currency-split-row"><span>{item}</span><div className="currency-split-input">{!percent && <em>{currencySymbol(item)}</em>}<input type="number" min="0" step="any" required value={split[item] ?? ''} placeholder={percent ? '0' : '0.00'} aria-label={`${item} ${percent ? 'percentage' : 'amount'}`} onChange={event => onChange({ ...split, [item]: event.target.value })} />{percent && <em>%</em>}</div></div>)}
+      {percent && <small className={`field-hint ${Math.round(total * 100) / 100 === 100 ? '' : 'currency-split-off'}`}>Total {Math.round(total * 100) / 100}% of 100%</small>}
+    </div>;
+  }
   if (type === 'computed') return <input value={value ?? ''} readOnly aria-label={`${label} (computed)`} />;
   if (type === 'rate') return <input className="rate-box" value={value ?? 0} readOnly aria-label={`${label} (computed)`} />;
   if (type === 'percent') return <div className="percent-field"><input value={value ?? 0} readOnly aria-label={`${label} (computed)`} /><span>%</span></div>;
@@ -351,7 +377,8 @@ function InputField({ field, value, onChange, draft = {}, required = true }) {
   if (type === 'date') return <DateInput value={toIsoDate(value)} aria-label={label} onChange={onChange} />;
   // Start and End are a month and a year; the record keeps the first day (Start) or the last day (End) of that month.
   if (type === 'monthyear') return <MonthYearField fieldKey={key} label={label} value={value} onChange={onChange} required={required} notBefore={key === 'end' ? toIsoDate(draft.start) : ''} />;
-  if (type === 'textarea') return <textarea value={value ?? ''} onChange={e => onChange(e.target.value)} placeholder="Enter remarks" />;
+  // Remarks: up to 250 characters (agreed 25 Nov 2026).
+  if (type === 'textarea') return <><textarea maxLength={REMARKS_MAX} value={value ?? ''} onChange={e => onChange(e.target.value.slice(0, REMARKS_MAX))} placeholder="Enter remarks" /><small className="field-hint">{String(value ?? '').length} / {REMARKS_MAX} characters</small></>;
   // Basic Pay Amount takes only as many decimals as Core > Services Information > Payroll > Rounding Off sets for Basic Pay (like the rates it drives).
   if (key === 'amount' && 'payType' in draft) {
     const places = readPayrollRounding().basicPay;
@@ -411,6 +438,13 @@ function normalizePayrollRecord(section, input) {
     const rate = typedRate ?? (loanConfig ? Number(loanConfig.interest || 0) : null);
     const interest = rate !== null ? Math.round(Number(draft.principal || 0) * rate / 100 * (loanConfig ? Number(loanConfig.terms || 0) : monthsBetween) / 12 * 100) / 100 : Number(draft.interest || 0);
     if (loanConfig && (draft.amount === undefined || String(draft.amount).trim() === '') && loanConfig.amortization) draft = { ...draft, amount: String(loanConfig.amortization) };
+    // The loan runs for the setup's Terms: End Date = Start Date + Terms months − 1 day. It is filled while blank
+    // or still the date it filled before, so an End Date typed by hand is kept.
+    const terms = loanConfig ? Number(loanConfig.terms || 0) : 0;
+    if (terms > 0 && toIsoDate(draft.startDate) && (!String(draft.endDate || '').trim() || draft.endDate === draft.termsEndDate)) {
+      const endDate = loanEndFromTerms(draft.startDate, terms);
+      draft = { ...draft, endDate, termsEndDate: endDate };
+    }
     draft = { ...draft, interest: String(interest) };
     const loanPlaces = readPayrollRounding().loans;
     const totalLoan = roundTo(Number(draft.principal || 0) + interest, loanPlaces);
@@ -491,7 +525,8 @@ function recalculateSection(section, rows, context = {}) {
     const used = new Map();
     return rows.map(row => {
       if (row.classification !== 'De Minimis') return { ...row, nonTaxableAmount: '', taxableAmount: '', thresholdNote: '' };
-      const key = row.name || row.code;
+      // The ceiling is the one of the De Minimis Benefit set in Earning Configuration (by name when none is set).
+      const key = row.deMinimisBenefit || configured('earnings').find(item => item.name === row.name)?.deMinimisBenefit || row.name || row.code;
       const consumed = used.get(key) || 0;
       const split = deMinimisSplit(key, row.amount, consumed, row.effectiveDate);
       used.set(key, consumed + split.nonTaxable);
@@ -507,6 +542,84 @@ function recalculateSection(section, rows, context = {}) {
 }
 
 /** The payroll runs that computed a line for this employee (any company), for the "used in payroll" lock. */
+/**
+ * The De Minimis threshold of a Fixed Earning and how much of it this year's payroll transactions have used:
+ * the threshold and its basis come from the De Minimis Benefit set in Earning Configuration; Used adds the
+ * non-taxable amount paid in the year's computed, not cancelled, transactions under that benefit, by every
+ * earning that shares it (agreed 30 Oct 2026).
+ */
+/** The De Minimis classification and benefit Earning Configuration sets for an earning, for rows saved without them. */
+const configuredDeMinimis = name => { const item = configured('earnings').find(entry => entry.name === name); return item ? { classification: item.taxability === 'Non-taxable' ? item.classification : '', deMinimisBenefit: item.deMinimisBenefit } : {}; };
+
+function deMinimisStanding(draft, employeeCode) {
+  if (draft.classification !== 'De Minimis') return {};
+  const asOf = toIsoDate(draft.effectiveDate) || new Date().toISOString().slice(0, 10);
+  const benefit = draft.deMinimisBenefit || draft.name;
+  const rule = deMinimisRules(effectiveVersion('deMinimis', asOf)).find(row => row.name === benefit || row.code === benefit);
+  const money = value => `₱ ${Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
+  const rostered = employeeRoster.find(item => item.code === employeeCode);
+  const year = asOf.slice(0, 4);
+  let used = 0; let paid = false;
+  try {
+    for (let index = 0; rostered && index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (!key || !key.startsWith('atlas-payroll-runs-v1')) continue;
+      const saved = JSON.parse(localStorage.getItem(key));
+      (Array.isArray(saved) ? saved : []).filter(run => run.status !== 'Cancelled' && String(toIsoDate(run.periodEnd || run.payoutDate) || '').startsWith(year)).forEach(run => {
+        const line = (run.result?.lines || []).find(item => item.employeeId === rostered.employeeId && item.status === 'Computed');
+        // Every earning tagged with the same De Minimis Benefit shares its threshold, so Used Threshold adds them all.
+        (line?.earnings || []).filter(item => item.name === draft.name || (item.classification === 'De Minimis'
+          && (item.deMinimisBenefit || configuredDeMinimis(item.name).deMinimisBenefit || item.name) === benefit))
+          .forEach(item => { paid = true; used += Number(item.amount || 0); });
+      });
+    }
+  } catch { /* an unreadable store means nothing is known to be used */ }
+  if (!rule) return { deMinimisThreshold: 'No threshold set for this benefit', deMinimisBasis: '—', deMinimisPaid: paid, deMinimisUsed: money(used), deMinimisRemaining: '—' };
+  return { deMinimisThreshold: money(rule.ceiling), deMinimisBasis: rule.frequency, deMinimisPaid: paid, deMinimisUsed: money(used), deMinimisRemaining: money(Math.max(0, rule.ceiling - used)) };
+}
+
+const REMARKS_MAX = 250;
+const PAY_ITEM_SECTIONS = ['earnings', 'bonuses', 'deductions', 'loans'];
+const POSTED_RUN_STATUSES = ['Posted', 'Locked'];
+/** Every field of a section a user can see or filter on: the table columns first, then the form fields the table leaves out. */
+function allFieldsOf(section) {
+  const seen = new Set();
+  const out = [];
+  section.columns.forEach(([key, label]) => { if (!seen.has(key)) { seen.add(key); out.push([key, label]); } });
+  section.fields.forEach(([key, label, type]) => { if (!seen.has(key) && !['heading', 'status'].includes(type)) { seen.add(key); out.push([key, label]); } });
+  return out;
+}
+/** A value as text for export and filters: a split per currency reads "PHP: 50; JPY: 50". */
+function plainValue(key, value) {
+  if (value && typeof value === 'object') return Object.entries(value).map(([name, part]) => `${name}: ${part}`).join('; ');
+  const shown = formatCell(key, value);
+  return shown === '—' ? '' : String(shown ?? '');
+}
+/**
+ * The taxable rows payroll generated for this employee when a De Minimis threshold ran out (Adjustment after Threshold),
+ * from Draft on. Shown read-only in Fixed Earnings and exported with it.
+ */
+function generatedEarningRows(employeeCode) {
+  const rostered = employeeRoster.find(item => item.code === employeeCode) || currentRoster().find(item => item.code === employeeCode);
+  if (!rostered) return [];
+  const out = [];
+  try {
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (!key || !key.startsWith('atlas-payroll-runs-v1')) continue;
+      const saved = JSON.parse(localStorage.getItem(key));
+      (Array.isArray(saved) ? saved : []).filter(run => !['Cancelled', 'Open'].includes(run.status)).forEach(run => {
+        const line = (run.result?.lines || []).find(item => item.employeeId === rostered.employeeId && item.status === 'Computed');
+        (line?.earnings || []).forEach((item, position) => {
+          if (item.classification !== 'Taxable Allowance' || !/De Minimis/.test(String(item.source || ''))) return;
+          out.push({ id: `generated-${run.transactionNumber}-${position}`, generated: true, dateCreated: toIsoDate(run.periodEnd) || '', code: item.code, name: item.name, amount: String(item.amount), taxability: 'Taxable', type: 'Taxable Allowance', source: `System generated: ${item.source} (${run.transactionNumber})` });
+        });
+      });
+    }
+  } catch { /* an unreadable store shows no generated rows */ }
+  return out;
+}
+
 function readRunsOfEmployee(employeeCode) {
   const rostered = employeeRoster.find(item => item.code === employeeCode);
   if (!rostered) return [];
@@ -543,8 +656,8 @@ function applicableLoanNames(employee) {
   return covering.length || !configured('loans').length ? (covering.length ? covering.map(item => item.name) : referenceValues('loan-types')) : [];
 }
 
-function EntryModal({ section, record, onClose, onSave, preview, setup = {}, employee = null, left = 0 }) {
-  const [draft, setDraft] = useState(() => normalizePayrollRecord(section, { dateCreated: createdToday(), ...(section.key === 'basicPay' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Per Year', workHours: String(setup.workHours || 8) } : {}), ...(section.key === 'costAllocation' && !record?.id ? { percentage: String(left) } : {}), ...(section.key === 'allowances' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Work Days per Year', workHours: String(setup.workHours || 8), effectiveDate: today } : {}), ...(section.key === 'bonuses' && !record?.id ? { annualThreshold: String(referenceValues('bonus-ceilings', 'ceiling')[0] || ''), effectiveDate: today } : {}), ...(section.key === 'earnings' && !record?.id && setup.paymentMode ? { paymentMode: setup.paymentMode } : {}), ...record }));
+function EntryModal({ section, record, onClose, onSave, preview, setup = {}, employee = null, left = 0, limited = false }) {
+  const [draft, setDraft] = useState(() => normalizePayrollRecord(section, { dateCreated: createdToday(), ...(section.key === 'basicPay' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Per Year', workHours: String(setup.workHours || 8) } : {}), ...(section.key === 'costAllocation' && !record?.id ? { percentage: String(left) } : {}), ...(section.key === 'allowances' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Work Days per Year', workHours: String(setup.workHours || 8), effectiveDate: today } : {}), ...(section.key === 'bonuses' && !record?.id ? { annualThreshold: String(referenceValues('bonus-ceilings', 'ceiling')[0] || ''), effectiveDate: today } : {}), ...(section.key === 'earnings' && !record?.id && setup.paymentMode ? { paymentMode: setup.paymentMode } : {}), ...(section.key === 'earnings' && !record?.id ? { currency: employeeCurrencies(employee?.id)[0], splitBy: 'Percentage' } : {}), ...record, ...(section.key === 'earnings' ? { currencies: employeeCurrencies(employee?.id) } : {}) }));
   const [reason, setReason] = useState('');
   // Pay-affecting sections keep an employee-level audit, with optional remarks.
   const audited = AUDITED_SECTIONS.includes(section.key);
@@ -552,6 +665,8 @@ function EntryModal({ section, record, onClose, onSave, preview, setup = {}, emp
   const hasRemarksField = section.fields.some(field => field[0] === 'remarks');
   // De Minimis: warn while the amount is typed, not only after saving (§10.2).
   const previewed = preview?.(draft);
+  // De Minimis threshold, basis, used and remaining, shown read-only on a Fixed Earning (not stored with it).
+  const shown = section.key === 'earnings' ? { ...draft, ...deMinimisStanding(draft, employee?.id) } : draft;
   const ceilingWarning = draft.classification === 'De Minimis' && previewed?.thresholdNote
     ? (Number(previewed.taxableAmount) > 0 ? `Over the De Minimis ceiling: ₱ ${Number(previewed.nonTaxableAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })} stays non-taxable and ₱ ${Number(previewed.taxableAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })} is ${previewed.thresholdNote.replace(/^Excess /, '')}.` : `${previewed.thresholdNote} for ${draft.name || 'this benefit'} — the whole amount will be treated as taxable.`)
     : '';
@@ -566,8 +681,8 @@ function EntryModal({ section, record, onClose, onSave, preview, setup = {}, emp
   // Computed values (rates, totals, balances, codes) follow the entry as it is filled in.
   // Changing one MWE place field clears the narrower choices below it, which may no longer apply.
   const narrower = key => (section.key === 'basicPay' && MWE_PLACE_FIELDS.includes(key) ? Object.fromEntries(MWE_PLACE_FIELDS.slice(MWE_PLACE_FIELDS.indexOf(key) + 1).map(field => [field, ''])) : null);
-  const change = (key, value) => setDraft(previous => normalizePayrollRecord(section, { ...previous, ...narrower(key), ...(key === 'name' ? (section.key === 'earnings' ? earningDefaults(value) : section.key === 'bonuses' ? bonusDefaults(value) : {}) : {}), [key]: value }));
-  return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><section className="modal employee-entry-modal" role="dialog" aria-modal="true" aria-label={`${record?.id ? 'Edit' : 'Add'} ${section.title.replace('13th Month Pay and ', '')}`}><header><h2>{record?.id ? 'Edit' : 'Add'} {section.title.replace('13th Month Pay and ', '')}</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header><form onSubmit={e => { e.preventDefault(); onSave(normalizePayrollRecord(section, draft), hasRemarksField ? String(draft.remarks || '').trim() : reason.trim()); }}>{ceilingWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{ceilingWarning}</p>}{mweWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{mweWarning}</p>}<div className="employee-form-grid" data-section={section.key}>{section.fields.filter(field => typeof field[4] !== 'function' || field[4](draft)).map(field => section.key === 'basicPay' && ['periodStart', 'periodEnd'].includes(field[0]) ? [field[0], field[1], field[2], periodsForFrequency(setup.paymentMode), field[4]] : section.key === 'loans' && field[0] === 'payItem' ? [field[0], field[1], field[2], draft => (draft.loanSource === 'Government Loan' ? field[3](draft) : applicableLoanNames(employee)), field[4]] : field).map(field => { const required = isRequired(section, field); return <label key={field[0]} className={`ef-${field[0]}`}>{field[1]} {required && <span className="required">*</span>}<InputField field={field} draft={draft} value={draft[field[0]]} required={required} onChange={value => change(field[0], value)} /></label>; })}{audited && !hasRemarksField && <label className="employee-change-reason">Remarks<textarea value={reason} placeholder="Optional — kept in the employee change history." onChange={event => setReason(event.target.value)} /></label>}</div><footer className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={onClose}>Cancel</button><button className="button primary">{record?.id ? 'Save' : 'Add'}</button></footer></form></section></div>;
+  const change = (key, value) => setDraft(previous => normalizePayrollRecord(section, { ...previous, ...narrower(key), ...(key === 'name' ? (section.key === 'earnings' ? earningDefaults(value) : section.key === 'bonuses' ? bonusDefaults(value) : {}) : {}), ...(key === 'splitBy' ? { currencySplit: {} } : {}), [key]: value }));
+  return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><section className="modal employee-entry-modal" role="dialog" aria-modal="true" aria-label={`${record?.id ? 'Edit' : 'Add'} ${section.title.replace('13th Month Pay and ', '')}`}><header><h2>{record?.id ? 'Edit' : 'Add'} {section.title.replace('13th Month Pay and ', '')}</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header><form onSubmit={e => { e.preventDefault(); onSave(normalizePayrollRecord(section, draft), hasRemarksField ? String(draft.remarks || '').trim() : reason.trim()); }}>{ceilingWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{ceilingWarning}</p>}{mweWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{mweWarning}</p>}{limited && <p className="lifecycle-warning" role="note">Used in a posted payroll: only Hold Date and Remarks can be changed. To change anything else, add a new entry with a new Effectivity Date.</p>}<div className="employee-form-grid" data-section={section.key}>{section.fields.filter(field => typeof field[4] !== 'function' || field[4](shown)).map(field => section.key === 'basicPay' && ['periodStart', 'periodEnd'].includes(field[0]) ? [field[0], field[1], field[2], periodsForFrequency(setup.paymentMode), field[4]] : section.key === 'loans' && field[0] === 'payItem' ? [field[0], field[1], field[2], draft => (draft.loanSource === 'Government Loan' ? field[3](draft) : applicableLoanNames(employee)), field[4]] : field).map(field => { const fixed = limited && !['holdDate', 'remarks'].includes(field[0]) && !['heading', 'status'].includes(field[2]); const required = !fixed && isRequired(section, field, shown); return <label key={field[0]} className={`ef-${field[0]}`}>{field[1]} {required && <span className="required">*</span>}{fixed ? <input value={plainValue(field[0], shown[field[0]])} readOnly aria-label={`${field[1]} (locked)`} /> : <InputField field={field} draft={shown} value={shown[field[0]]} required={required} onChange={value => change(field[0], value)} />}{section.key === 'earnings' && field[0] === 'amount' && !fixed && computesInPayroll(shown.name) && <small className="field-hint">Optional: leave blank and payroll computes it from Earning Configuration (Auto-compute). A typed amount is paid as typed.</small>}</label>; })}{audited && !hasRemarksField && <label className="employee-change-reason">Remarks<textarea value={reason} placeholder="Optional — kept in the employee change history." onChange={event => setReason(event.target.value)} /></label>}</div><footer className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={onClose}>Cancel</button><button className="button primary">{record?.id ? 'Save' : 'Add'}</button></footer></form></section></div>;
 }
 
 function ConfirmDelete({ name, onClose, onDelete, askReason = false }) {
@@ -609,19 +724,26 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(5);
   const uploadRef = useRef(null);
-  const allRows = section.key === 'earnings' ? [...rows, ...inheritedEarnings(rows, employee)] : rows;
+  const allRows = section.key === 'earnings' ? [...rows, ...inheritedEarnings(rows, employee), ...(employee ? generatedEarningRows(employee.id) : [])] : rows;
   // Slide 7: a Basic Pay entry already used in a payroll cannot be changed or deleted; a change is a new version.
+  // A pay item (25 Nov 2026): it stays editable while its payroll is not posted; once a posted payroll used it, only Hold Date
+  // and Remarks can change and a new amount is a new entry with a new Effectivity Date. It can be deleted only while no payroll,
+  // not even an Open one, has picked it up.
+  const runsOfEmployee = useMemo(() => (employee ? readRunsOfEmployee(employee.id) : []), [employee, rows]);
   const usedBy = useMemo(() => {
     if (!employee) return new Map();
-    if (section.key === 'basicPay') return basicPayUsage(rows, readRunsOfEmployee(employee.id));
-    return ['earnings', 'bonuses', 'deductions', 'loans'].includes(section.key) ? recordUsage(section.key, rows, readRunsOfEmployee(employee.id)) : new Map();
-  }, [section.key, rows, employee]);
+    if (section.key === 'basicPay') return basicPayUsage(rows, runsOfEmployee);
+    return PAY_ITEM_SECTIONS.includes(section.key) ? recordUsage(section.key, rows, runsOfEmployee.filter(run => POSTED_RUN_STATUSES.includes(run.status))) : new Map();
+  }, [section.key, rows, employee, runsOfEmployee]);
+  const linkedBy = useMemo(() => (PAY_ITEM_SECTIONS.includes(section.key) && employee ? recordUsage(section.key, rows, runsOfEmployee) : usedBy), [section.key, rows, employee, runsOfEmployee, usedBy]);
+  const [blankOnly, setBlankOnly] = useState(false);
+  const filterFields = allFieldsOf(section);
   const setup = useMemo(() => { // An employee added in the Masterfile is not in the seed roster, so the current roster (which includes new hires) is read too.
     const rostered = employee ? (employeeRoster.find(item => item.code === employee.id) || currentRoster().find(item => item.code === employee.id)) : null; return { workDays: rostered?.payroll?.factorDays, workHours: rostered?.payroll?.workHoursPerDay, paymentMode: rostered?.payroll?.paymentMode }; }, [employee]);
   const cellText = (row, key) => String(formatCell(key, row[key]) ?? '');
   const matchedRows = allRows
     .filter(row => !query.trim() || section.columns.some(([key]) => cellText(row, key).toLowerCase().includes(query.trim().toLowerCase())))
-    .filter(row => !filterKey || !filterValue.trim() || cellText(row, filterKey).toLowerCase().includes(filterValue.trim().toLowerCase()))
+    .filter(row => !filterKey || (blankOnly ? !plainValue(filterKey, row[filterKey]).trim() : !filterValue.trim() || plainValue(filterKey, row[filterKey]).toLowerCase().includes(filterValue.trim().toLowerCase())))
     .sort((a, b) => (sort.key ? cellText(a, sort.key).localeCompare(cellText(b, sort.key), undefined, { numeric: true }) * (sort.dir === 'asc' ? 1 : -1) : 0));
   const pageCount = Math.max(1, Math.ceil(matchedRows.length / pageSize));
   const currentPage = Math.min(page, pageCount);
@@ -634,8 +756,16 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
   };
   const save = (draft, reason = '') => {
     let completionNote = '';
-    const entryIssues = entryProblems(section.key, draft, section.fields, section.fields.filter(field => isRequired(section, field)).map(field => field[0]), { rows, hireDate: employee?.hireDate });
+    const entryIssues = entryProblems(section.key, draft, section.fields, section.fields.filter(field => isRequired(section, field, draft)).map(field => field[0]), { rows, hireDate: employee?.hireDate });
     if (entryIssues.length) { notify({ type: 'error', message: entryIssues[0] }); return; }
+    // An entry a posted payroll used keeps its split; only Hold Date and Remarks are being changed.
+    if (section.key === 'earnings' && (draft.currencies || []).length > 1 && !(draft.id && usedBy.has(draft.id))) {
+      const split = draft.currencySplit || {};
+      if (draft.currencies.some(item => !String(split[item] ?? '').trim() || Number.isNaN(Number(split[item])))) { notify({ type: 'error', message: `Enter the ${draft.splitBy === 'Amount' ? 'amount' : 'percentage'} for each currency.` }); return; }
+      if (draft.splitBy !== 'Amount' && Math.abs(draft.currencies.reduce((sum, item) => sum + Number(split[item]), 0) - 100) > 0.001) { notify({ type: 'error', message: 'The currency percentages must total 100%.' }); return; }
+      // Split by Amount: the Earning Amount payroll reads is the first currency's amount.
+      if (draft.splitBy === 'Amount') draft = { ...draft, amount: String(split[draft.currencies[0]]) };
+    }
     if (section.key === 'bankInformation' && rows.some(row => row.id !== draft.id && row.accountNumber && row.accountNumber === draft.accountNumber)) {
       notify({ type: 'error', message: 'This bank account number is already registered for the employee.' }); return;
     }
@@ -658,7 +788,18 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
       const periodIssues = basicPayPeriodProblems(draft, setup.paymentMode);
       if (periodIssues.length) { notify({ type: 'error', message: periodIssues[0] }); return; }
     }
-    if (draft.id && usedBy.has(draft.id)) { notify({ type: 'error', message: `This ${section.title} entry was used by ${usedBy.get(draft.id).join(', ')} and cannot be changed. Add a new entry with a new Effectivity Date.` }); return; }
+    if (draft.id && usedBy.has(draft.id)) {
+      const before = rows.find(row => row.id === draft.id) || {};
+      const same = (a, b) => JSON.stringify(a ?? '') === JSON.stringify(b ?? '');
+      const changedOther = section.key === 'basicPay' || section.fields.some(([key, , type]) => !['holdDate', 'remarks'].includes(key) && !['computed', 'heading', 'status'].includes(type) && !same(before[key], draft[key]));
+      if (changedOther) { notify({ type: 'error', message: `This ${section.title} entry was used by ${usedBy.get(draft.id).join(', ')}: only Hold Date and Remarks can be changed. Add a new entry with a new Effectivity Date.` }); return; }
+    }
+    if (String(draft.remarks || '').length > REMARKS_MAX) { notify({ type: 'error', message: `Remarks can be up to ${REMARKS_MAX} characters.` }); return; }
+    // One entry per employee, code, name and Effectivity Date (25 Nov 2026).
+    if (['earnings', 'bonuses', 'deductions'].includes(section.key) && toIsoDate(draft.effectiveDate)) {
+      const keyOf = row => `${String(row.code || '').toLowerCase()}|${String(row.name || '').toLowerCase()}|${toIsoDate(row.effectiveDate)}`;
+      if (rows.some(row => row.id !== draft.id && !row.generated && keyOf(row) === keyOf(draft))) { notify({ type: 'error', message: `${draft.name || 'This item'} already has an entry with Effectivity Date ${formatCell('effectiveDate', toIsoDate(draft.effectiveDate))}. Use a different Effectivity Date.` }); return; }
+    }
     if (section.key === 'bonuses' && Number(draft.transactionThreshold) > 0 && Number(draft.annualThreshold) > 0 && Number(draft.transactionThreshold) > Number(draft.annualThreshold)) {
       notify({ type: 'error', message: 'The Per Transaction Non-Taxable Threshold cannot be more than the Annual Non-Taxable Threshold.' }); return;
     }
@@ -668,7 +809,18 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
     }
     const { inherited, ...entry } = draft;
     const own = inherited ? { ...entry, id: undefined, source: 'From Earning Configuration (edited)' } : entry;
-    const nextRows = own.id ? rows.map(row => row.id === own.id ? own : row) : [{ ...own, id: Math.max(0, ...rows.map(row => Number(row.id) || 0)) + 1 }, ...rows];
+    let nextRows = own.id ? rows.map(row => row.id === own.id ? own : row) : [{ ...own, id: Math.max(0, ...rows.map(row => Number(row.id) || 0)) + 1 }, ...rows];
+    // A new entry with the same code and name and a later Effectivity Date holds the earlier one from that date (as in Dorado).
+    if (!own.id && ['earnings', 'bonuses', 'deductions'].includes(section.key) && toIsoDate(own.effectiveDate)) {
+      const from = toIsoDate(own.effectiveDate);
+      let heldCount = 0;
+      nextRows = nextRows.map(row => {
+        if (row === nextRows[0] || toIsoDate(row.holdDate) || String(row.code || '') !== String(own.code || '') || String(row.name || '') !== String(own.name || '') || !(toIsoDate(row.effectiveDate) && toIsoDate(row.effectiveDate) < from)) return row;
+        heldCount += 1;
+        return { ...row, holdDate: from, autoHold: { by: 'newer entry', reason: `Replaced from ${from}` } };
+      });
+      if (heldCount) completionNote += ` The earlier ${own.name} entr${heldCount === 1 ? 'y is' : 'ies are'} held from ${formatCell('holdDate', from)}.`;
+    }
     if (section.key === 'costAllocation') {
       const totalPercentage = nextRows.reduce((total, row) => total + Number(row.percentage || 0), 0);
       if (totalPercentage > 100) { notify({ type: 'error', message: 'Cost allocation cannot exceed 100%.' }); return; }
@@ -701,7 +853,7 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
         headers.forEach((header, i) => { if (labels[header]) row[labels[header]] = values[i]; });
         if (Object.keys(row).length <= 1) errors.push({ row: index + 2, reason: `No ${section.title} value on this row.` });
         // A Fixed Earning without a Payment Mode takes the employee's; several Frequency periods in one cell are separated by semicolons.
-        if (section.key === 'earnings') { if (!row.paymentMode && setup.paymentMode) row.paymentMode = setup.paymentMode; if (row.frequency) row.frequency = row.frequency.replaceAll(';', ','); }
+        if (section.key === 'earnings') { if (!row.currency) row.currency = employeeCurrencies(employee?.id)[0]; if (!row.paymentMode && setup.paymentMode) row.paymentMode = setup.paymentMode; if (row.frequency) row.frequency = row.frequency.replaceAll(';', ','); }
         return normalizePayrollRecord(section, row);
       });
       const added = parsed.filter(row => Object.keys(row).length > 1);
@@ -733,17 +885,18 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
   };
   return <section className="employee-data-section" data-section={section.key}>
     <button className="employee-section-heading" onClick={() => setOpen(!open)}><span>{section.title}</span>{open ? <CaretUp /> : <CaretDown />}</button>
-    {open && <div className="employee-section-body"><div className="employee-section-actions"><button className="button secondary" onClick={() => setEditing({})}><Plus /> Add entry</button></div>
+    {open && <div className="employee-section-body"><div className="employee-section-actions"><button className="button secondary" onClick={() => setEditing({})}><Plus /> Add entry</button>{PAY_ITEM_SECTIONS.includes(section.key) && <><button className="button secondary" onClick={() => exportSectionRows(section, matchedRows, 'xlsx', employee?.name)}>Export Excel</button><button className="button secondary" onClick={() => exportSectionRows(section, matchedRows, 'csv', employee?.name)}>Export CSV</button></>}</div>
       <div className="employee-table-tools">
         <div className="employee-table-search"><MagnifyingGlass /><input value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} placeholder="Search" aria-label={`Search ${section.title}`} /></div>
-        <select value={filterKey} onChange={event => { setFilterKey(event.target.value); setFilterValue(''); setPage(1); }} aria-label={`Filter ${section.title} by column`}><option value="">Filter by column</option>{section.columns.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select>
-        {filterKey && <input value={filterValue} onChange={event => { setFilterValue(event.target.value); setPage(1); }} placeholder="Contains" aria-label="Filter value" />}
-        {(query || filterKey || sort.key) && <button className="button secondary" onClick={() => { setQuery(''); setFilterKey(''); setFilterValue(''); setSort({ key: '', dir: 'asc' }); setPage(1); }}>Clear</button>}
+        <select value={filterKey} onChange={event => { setFilterKey(event.target.value); setFilterValue(''); setBlankOnly(false); setPage(1); }} aria-label={`Filter ${section.title} by column`}><option value="">Filter by column</option>{filterFields.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select>
+        {filterKey && !blankOnly && <input value={filterValue} onChange={event => { setFilterValue(event.target.value); setPage(1); }} placeholder="Contains" aria-label="Filter value" />}
+        {filterKey && <label className="filter-blank"><input type="checkbox" checked={blankOnly} onChange={event => { setBlankOnly(event.target.checked); setPage(1); }} /> Blank only</label>}
+        {(query || filterKey || sort.key) && <button className="button secondary" onClick={() => { setQuery(''); setFilterKey(''); setFilterValue(''); setBlankOnly(false); setSort({ key: '', dir: 'asc' }); setPage(1); }}>Clear</button>}
       </div>
-      <div className="employee-table-wrap"><table className="employee-table"><thead><tr>{section.columns.map(([key, label]) => <th key={label} aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}><button className="th-sort" onClick={() => sortBy(key)} aria-label={`Sort by ${label}`}>{label}{sort.key === key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>)}<th>Action</th></tr></thead><tbody>{shownRows.length ? shownRows.map(row => <tr key={row.id}>{section.columns.map(([key]) => <td key={key}>{key === 'dmLink' ? <DeMinimisLinkIcon name={row.name} links={deMinimisLinks(configured('earnings'))} /> : formatCell(key, row[key])}</td>)}<td><div className="row-actions always">{usedBy.has(row.id) ? <><span className="status-pill locked" title={`Used by ${usedBy.get(row.id).join(', ')}. Add a new entry with a new Effectivity Date to change it.`}>Used in payroll</span><button disabled aria-label="Edit" title="Used in payroll"><PencilSimple /></button><button disabled aria-label="Delete" title="Used in payroll"><Trash /></button></> : <><button onClick={() => setEditing(row)} aria-label="Edit"><PencilSimple /></button>{!row.inherited && <button onClick={() => setDeleting(row)} aria-label="Delete"><Trash /></button>}</>}</div></td></tr>) : <tr><td colSpan={section.columns.length + 1}><div className="empty-state compact"><h3>{allRows.length ? 'No entries match' : 'No entries yet'}</h3><p>{allRows.length ? 'Change the search or the filter.' : 'Add or upload this employee’s payroll data.'}</p></div></td></tr>}</tbody></table></div>
+      <div className="employee-table-wrap"><table className="employee-table"><thead><tr>{section.columns.map(([key, label]) => <th key={label} aria-sort={sort.key === key ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}><button className="th-sort" onClick={() => sortBy(key)} aria-label={`Sort by ${label}`}>{label}{sort.key === key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : ''}</button></th>)}<th>Action</th></tr></thead><tbody>{shownRows.length ? shownRows.map(row => <tr key={row.id}>{section.columns.map(([key]) => <td key={key}>{key === 'dmLink' ? <DeMinimisLinkIcon name={row.name} links={deMinimisLinks(configured('earnings'))} /> : section.key === 'earnings' && key === 'amount' && row.currency ? `${currencySymbol(row.currency)} ${Number(row.amount || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : section.key === 'earnings' && key.startsWith('deMinimis') ? (() => { const standing = deMinimisStanding({ ...configuredDeMinimis(row.name), ...row }, employee?.id); return (key === 'deMinimisUsed' || key === 'deMinimisRemaining') && !standing.deMinimisPaid ? '—' : (standing[key] || '—'); })() : section.key === 'earnings' && key === 'currency' ? (row.currencies?.length > 1 && row.currencySplit ? row.currencies.map(item => { const code = /\(([A-Z]{3})\)$/.exec(item)?.[1] || item; const part = row.currencySplit[item]; return row.splitBy === 'Amount' ? `${currencySymbol(item)} ${Number(part || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : `${code} ${part || 0}%`; }).join(' · ') : (row.currency || 'Philippine Peso (PHP)')) : formatCell(key, row[key])}</td>)}<td><div className="row-actions always">{row.generated ? <span className="status-pill locked" title={row.source}>System generated</span> : usedBy.has(row.id) ? <><span className="status-pill locked" title={`Used by ${usedBy.get(row.id).join(', ')}. Add a new entry with a new Effectivity Date to change it.`}>Used in payroll</span>{section.key === 'basicPay' ? <button disabled aria-label="Edit" title="Used in payroll"><PencilSimple /></button> : <button onClick={() => setEditing(row)} aria-label="Edit" title="Only Hold Date and Remarks can be changed"><PencilSimple /></button>}<button disabled aria-label="Delete" title="Used in payroll"><Trash /></button></> : <><button onClick={() => setEditing(row)} aria-label="Edit"><PencilSimple /></button>{!row.inherited && (linkedBy.has(row.id) ? <button disabled aria-label="Delete" title={`Picked up by ${linkedBy.get(row.id).join(', ')}: only an entry no payroll has used can be deleted.`}><Trash /></button> : <button onClick={() => setDeleting(row)} aria-label="Delete"><Trash /></button>)}</>}</div></td></tr>) : <tr><td colSpan={section.columns.length + 1}><div className="empty-state compact"><h3>{allRows.length ? 'No entries match' : 'No entries yet'}</h3><p>{allRows.length ? 'Change the search or the filter.' : 'Add or upload this employee’s payroll data.'}</p></div></td></tr>}</tbody></table></div>
       <div className="employee-pagination"><span>Display <select value={pageSize} onChange={event => { setPageSize(Number(event.target.value)); setPage(1); }} aria-label="Items per page">{[5, 10, 20].map(size => <option key={size} value={size}>{size}</option>)}</select> per page · <strong>{matchedRows.length}</strong> item{matchedRows.length === 1 ? '' : 's'}</span><span className="employee-pager"><button onClick={() => setPage(currentPage - 1)} disabled={currentPage <= 1} aria-label="Previous page">‹</button>{currentPage} of {pageCount}<button onClick={() => setPage(currentPage + 1)} disabled={currentPage >= pageCount} aria-label="Next page">›</button></span></div>
     </div>}
-    {editing && <EntryModal section={section} record={editing.id ? editing : null} onClose={() => setEditing(null)} onSave={save} setup={setup} employee={employee} left={Math.max(0, 100 - rows.reduce((total, row) => total + Number(row.percentage || 0), 0))} preview={section.key === 'earnings' ? previewRow : undefined} />}
+    {editing && <EntryModal limited={Boolean(editing.id && section.key !== 'basicPay' && usedBy.has(editing.id))} section={section} record={editing.id ? editing : null} onClose={() => setEditing(null)} onSave={save} setup={setup} employee={employee} left={Math.max(0, 100 - rows.reduce((total, row) => total + Number(row.percentage || 0), 0))} preview={section.key === 'earnings' ? previewRow : undefined} />}
     {deleting && <ConfirmDelete askReason={audited} name={deleting.name || deleting.payItem || deleting.type || section.title} onClose={() => setDeleting(null)} onDelete={reason => { if (audited) logEmployeeChange({ employeeId: employee.id, section: section.key, action: 'Deleted', item: deleting.name || deleting.payItem || deleting.type || section.title, reason, changes: [], actor }); setRows(rows.filter(row => row.id !== deleting.id)); setDeleting(null); notify({ type: 'success', message: `${section.title} entry deleted.` }); }} />}
   </section>;
 }
@@ -755,14 +908,27 @@ function ChangeHistory({ section, entries, onClose }) {
 
 function CustomExport({ sections, onClose, onExport }) {
   const [selected, setSelected] = useState([sections[0].key]); const [format, setFormat] = useState('csv');
-  return <div className="modal-backdrop"><section className="modal custom-export-modal" role="dialog" aria-modal="true" aria-label="Custom Export"><header><h2>Custom Export</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header><div className="modal-body"><p className="form-intro">Choose which sections to export.</p><div className="export-checklist">{sections.map(section => <label key={section.key}><input type="checkbox" checked={selected.includes(section.key)} onChange={() => setSelected(prev => prev.includes(section.key) ? prev.filter(key => key !== section.key) : [...prev, section.key])} /> {section.title}</label>)}</div><label className="export-format">Export File Format<select value={format} onChange={e => setFormat(e.target.value)}><option value="csv">Excel / CSV</option><option value="word">Word</option><option value="pdf">PDF / Print</option></select></label><div className="modal-actions"><button className="button secondary" onClick={onClose}>Cancel</button><button className="button primary" disabled={!selected.length} onClick={() => onExport(selected, format)}>Export</button></div></div></section></div>;
+  return <div className="modal-backdrop"><section className="modal custom-export-modal" role="dialog" aria-modal="true" aria-label="Custom Export"><header><h2>Custom Export</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header><div className="modal-body"><p className="form-intro">Choose which sections to export.</p><div className="export-checklist">{sections.map(section => <label key={section.key}><input type="checkbox" checked={selected.includes(section.key)} onChange={() => setSelected(prev => prev.includes(section.key) ? prev.filter(key => key !== section.key) : [...prev, section.key])} /> {section.title}</label>)}</div><label className="export-format">Export File Format<select value={format} onChange={e => setFormat(e.target.value)}><option value="xlsx">Excel</option><option value="csv">CSV</option><option value="word">Word</option><option value="pdf">PDF / Print</option></select></label><div className="modal-actions"><button className="button secondary" onClick={onClose}>Cancel</button><button className="button primary" disabled={!selected.length} onClick={() => onExport(selected, format)}>Export</button></div></div></section></div>;
+}
+
+/** One section exported to Excel or CSV with every field, including those the table leaves out (Phase 1 export behaviour). */
+function exportSectionRows(section, rows, format, employeeName = 'Employee') {
+  const fields = allFieldsOf(section);
+  const values = rows.map(row => fields.map(([key]) => plainValue(key, row[key])));
+  const stem = `${String(employeeName).toLowerCase().replace(/\s+/g, '-')}-${section.key}`;
+  if (format === 'xlsx') download(`${stem}.xlsx`, makeXlsxSheets([{ name: section.title.slice(0, 31), rows: [fields.map(([, label]) => label), ...values] }]), XLSX_MIME);
+  else download(`${stem}.csv`, [fields.map(([, label]) => label), ...values].map(line => line.map(cell => `"${String(cell).replaceAll('"', '""')}"`).join(',')).join('\n'));
 }
 
 function exportEmployeeData(data, selectedKeys, format, employeeName = 'Employee') {
   const selected = sectionDefinitions.filter(section => selectedKeys.includes(section.key));
+  if (format === 'xlsx') {
+    download(`${employeeName.toLowerCase().replace(/\s+/g, '-')}-payroll.xlsx`, makeXlsxSheets(selected.map(section => ({ name: section.title.replace(/[\\/?*[\]:]/g, ' ').slice(0, 31), rows: [allFieldsOf(section).map(([, label]) => label), ...data[section.key].map(row => allFieldsOf(section).map(([key]) => plainValue(key, row[key])))] }))), XLSX_MIME);
+    return true;
+  }
   const csv = selected.map(section => {
-    const headers = section.columns.map(([, label]) => `"${label}"`).join(',');
-    const rows = data[section.key].map(row => section.columns.map(([key]) => `"${String(row[key] ?? '').replaceAll('"', '""')}"`).join(',')).join('\n');
+    const headers = allFieldsOf(section).map(([, label]) => `"${label}"`).join(',');
+    const rows = data[section.key].map(row => allFieldsOf(section).map(([key]) => `"${plainValue(key, row[key]).replaceAll('"', '""')}"`).join(',')).join('\n');
     return `${section.title}\n${headers}\n${rows}`;
   }).join('\n\n');
   if (format === 'pdf') {
@@ -854,7 +1020,7 @@ function BulkActions({ employees, setEmployees, notify }) {
       if (missing.length) errors.push({ row: 1, employeeCode: '', field: missing.join(', '), code: 'MISSING_FIELD', reason: 'Selected field is missing from the template.', rejectedValue: '' });
       const entries = []; const seen = new Set();
       rows.forEach((values, index) => {
-        const rowNumber = index + 2; const record = Object.fromEntries(headers.map((header, position) => [header, String(values[position] || '').trim()])); const employeeCode = record.employeeCode;
+        const rowNumber = sheet.rowNumbers?.[index] ?? index + 2; const record = Object.fromEntries(headers.map((header, position) => [header, String(values[position] || '').trim()])); const employeeCode = record.employeeCode;
         if (!employeeCode) { errors.push({ row: rowNumber, employeeCode: '', field: 'employeeCode', code: 'MISSING_EMPLOYEE', reason: 'Employee Code is required and immutable.', rejectedValue: '' }); return; }
         if (seen.has(employeeCode)) { errors.push({ row: rowNumber, employeeCode, field: 'employeeCode', code: 'DUPLICATE_EMPLOYEE', reason: 'Employee Code appears more than once in this attempt.', rejectedValue: employeeCode }); return; }
         seen.add(employeeCode);
@@ -977,7 +1143,7 @@ export function EmployeeMasterfile({ onBack, onNavigate, notify, company, compan
   // YTD utilisation the ceiling rules consume (§10.1). The latest recorded
   // year is what the current payroll year draws its remaining threshold from.
   const payrollContext = ytdContextOf(employee);
-  const runExport = (keys, format) => { if (exportEmployeeData(Object.fromEntries(sectionDefinitions.map(section => [section.key, rowsFor(employee, section)])), keys, format, employee.name)) notify({ type: 'success', message: 'Employee payroll export prepared.' }); setCustomExport(false); setExportMenu(false); };
+  const runExport = (keys, format) => { if (exportEmployeeData(Object.fromEntries(sectionDefinitions.map(section => [section.key, section.key === 'earnings' ? [...rowsFor(employee, section), ...generatedEarningRows(employee.id)] : rowsFor(employee, section)])), keys, format, employee.name)) notify({ type: 'success', message: 'Employee payroll export prepared.' }); setCustomExport(false); setExportMenu(false); };
   const selectEmployee = item => { setEmployeeId(item.id); setActiveTab('Personal Details'); setDetailOpen(true); };
   const tabs = ['Personal Details', 'Employee Record', 'Benefits', 'Time Off', 'Payroll Items', 'Payroll Data', 'Payroll Entries', 'Contacts', 'Leaves', 'Documents', 'Custom Fields'];
 

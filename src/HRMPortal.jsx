@@ -375,7 +375,7 @@ export function HRMPortal({ company, companies = [], companyId, onSelectCompany,
         {route.view === 'leave' && <LeaveBalancesWorkspace {...workspaceProps} />}
         {route.view === 'leave-planner' && <LeavePlannerWorkspace {...workspaceProps} />}
         {route.view === 'mdo' && <MdoBalancesWorkspace {...workspaceProps} />}
-        {route.view === 'calendar' && <CalendarWorkspace data={data} onBack={goHome} onNotify={flash} />}
+        {route.view === 'calendar' && <CalendarWorkspace data={data} setData={setData} onBack={goHome} onNotify={flash} />}
         {route.view === 'onboarding' && (access.canManageOnboarding ? <PeoplePreboardingWorkspace {...workspaceProps} /> : <PreboardingWorkspace {...workspaceProps} />)}
         {inManagement && (route.screen
           ? <ManagementScreen

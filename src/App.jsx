@@ -97,7 +97,9 @@ const coreModules = [
 const sideItems = [
   { label: 'Company Information', icon: Buildings, enabled: true, view: 'information' },
   { label: 'Calendar', icon: CalendarBlank, enabled: true, view: 'workspace:atlasCalendar' },
-  { label: 'People Preboarding', icon: IdentificationCard, enabled: true, view: 'workspace:atlasOnboarding', serviceCode: 'HRM' },
+  // Atlas Company Rules. The payroll policy register stays in Payroll > Policy Management.
+  { label: 'Company Rules', icon: Scales, enabled: true, view: 'workspace:atlasCompanyRules' },
+  { label: 'Employee Onboarding', icon: IdentificationCard, enabled: true, view: 'workspace:atlasOnboarding', serviceCode: 'HRM' },
   { label: 'Employee Charge Codes', icon: CurrencyCircleDollar, enabled: true, view: 'workspace:atlasChargeCodes', serviceCode: 'HRM' },
   { label: 'Happiness Meter', icon: CheckCircle, enabled: true, view: 'workspace:atlasHappiness', serviceCode: 'HAPPINESS' },
   { label: 'Wellness and Events', icon: FirstAid, enabled: true, view: 'workspace:atlasWellness', serviceCode: 'WELLNESS' },

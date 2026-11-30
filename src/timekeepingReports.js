@@ -261,7 +261,7 @@ export const timekeepingReportCatalog = Object.freeze([
   {
     key: 'dtr-summary',
     brdId: 'HT272',
-    label: 'DTR (Daily Time Record) Summary',
+    label: 'Daily Time Record Summary',
     description: 'Required against rendered hours per employee, with tardiness, undertime, absences and overtime.',
     columns: [
       ...identityColumns,
@@ -297,7 +297,7 @@ export const timekeepingReportCatalog = Object.freeze([
   {
     key: 'time-in-out-summary',
     brdId: 'HT273',
-    label: 'Time In/Time Out Summary',
+    label: 'Time In and Time Out Summary',
     description: 'Every punch in the period with break in/out, the tool used and the work location.',
     columns: [
       { key: 'date', label: 'Date', type: 'date' },
@@ -332,6 +332,68 @@ export const timekeepingReportCatalog = Object.freeze([
         }))
         .sort((left, right) => (left.date < right.date ? 1 : -1));
     },
+  },
+  // The five Atlas report types the mock-up lacked (added 30 Nov 2026). They read time logs and the roster only.
+  {
+    key: 'missing-time-in-out',
+    label: 'Missing Time In and Time Out Report',
+    description: 'Worked days with no Time In or no Time Out recorded.',
+    columns: [{ key: 'date', label: 'Date', type: 'date' }, ...identityColumns, { key: 'timeIn', label: 'Time In' }, { key: 'timeOut', label: 'Time Out' }, { key: 'missing', label: 'Missing Log' }],
+    build: ({ logs, employees }) => {
+      const byId = new Map(employees.map(employee => [employee.employeeId, employee]));
+      return logs
+        .filter(row => byId.has(row.employeeId) && row.status !== 'Absent' && row.status !== 'On Leave' && (!row.timeIn || !row.timeOut))
+        .map(row => ({ key: `missing-${row.logId}`, ...identityOf(byId.get(row.employeeId)), date: row.date, timeIn: row.timeIn || '-', timeOut: row.timeOut || '-', missing: !row.timeIn && !row.timeOut ? 'Time In and Time Out' : !row.timeIn ? 'Time In' : 'Time Out' }))
+        .sort((left, right) => (left.date < right.date ? 1 : -1));
+    },
+  },
+  {
+    key: 'unapproved-leave-absences',
+    label: 'Unapproved Leave and Absences',
+    description: 'Absences with no approved leave behind them, per day.',
+    columns: [{ key: 'date', label: 'Date', type: 'date' }, ...identityColumns, { key: 'status', label: 'Status' }, { key: 'remarks', label: 'Remarks' }],
+    build: ({ logs, employees }) => {
+      const byId = new Map(employees.map(employee => [employee.employeeId, employee]));
+      return logs
+        .filter(row => byId.has(row.employeeId) && (row.status === 'Absent' || (row.status === 'On Leave' && row.leaveStatus && row.leaveStatus !== 'Approved')))
+        .map(row => ({ key: `unapproved-${row.logId}`, ...identityOf(byId.get(row.employeeId)), date: row.date, status: row.status === 'Absent' ? 'Absent' : `Leave ${row.leaveStatus}`, remarks: row.remarks || '' }))
+        .sort((left, right) => (left.date < right.date ? 1 : -1));
+    },
+  },
+  {
+    key: 'unauthorized-pending-ot',
+    label: 'Unauthorized Pending OT',
+    description: 'Overtime rendered that is still pending or was never filed for approval.',
+    columns: [{ key: 'date', label: 'Date', type: 'date' }, ...identityColumns, { key: 'overtimeHours', label: 'OT Hours' }, { key: 'overtimeStatus', label: 'OT Status' }],
+    build: ({ logs, employees }) => {
+      const byId = new Map(employees.map(employee => [employee.employeeId, employee]));
+      return logs
+        .filter(row => byId.has(row.employeeId) && row.overtimeHours > 0 && row.overtimeStatus !== 'Approved' && row.overtimeStatus !== 'Rejected')
+        .map(row => ({ key: `pending-ot-${row.logId}`, ...identityOf(byId.get(row.employeeId)), date: row.date, overtimeHours: round2(row.overtimeHours), overtimeStatus: row.overtimeStatus || 'Not filed' }))
+        .sort((left, right) => (left.date < right.date ? 1 : -1));
+    },
+  },
+  {
+    key: 'work-location',
+    label: 'Work Location Report',
+    description: 'Days worked per work location for each employee in the period.',
+    columns: [...identityColumns, { key: 'office', label: 'Office Days' }, { key: 'remote', label: 'Remote Days' }, { key: 'other', label: 'Other Locations' }, { key: 'total', label: 'Days Worked' }],
+    build: ({ logs, employees }) => groupByEmployee(logs.filter(row => row.status !== 'Absent' && row.status !== 'On Leave'), employees).map(({ employee, rows }) => {
+      const remote = rows.filter(row => row.workLocation === 'Remote').length;
+      const office = rows.filter(row => /office/i.test(String(row.workLocation || ''))).length;
+      return { key: `location-${employee.employeeId}`, ...identityOf(employee), office, remote, other: rows.length - office - remote, total: rows.length };
+    }),
+  },
+  {
+    key: 'tenure',
+    label: 'Tenure Report',
+    description: 'Length of service per employee as of today, from the date hired.',
+    columns: [...identityColumns, { key: 'dateHired', label: 'Date Hired', type: 'date' }, { key: 'tenure', label: 'Tenure' }, { key: 'tenureYears', label: 'Years of Service' }],
+    build: ({ employees }) => employees.map(employee => {
+      const hired = employee.dateHired ? new Date(`${String(employee.dateHired).slice(0, 10)}T00:00:00`) : null;
+      const months = hired && !Number.isNaN(hired.getTime()) ? Math.max(0, (new Date().getFullYear() - hired.getFullYear()) * 12 + new Date().getMonth() - hired.getMonth()) : null;
+      return { key: `tenure-${employee.employeeId}`, ...identityOf(employee), dateHired: employee.dateHired || '', tenure: months == null ? '—' : `${Math.floor(months / 12)} yr ${months % 12} mo`, tenureYears: months == null ? '' : round2(months / 12) };
+    }),
   },
 ]);
 

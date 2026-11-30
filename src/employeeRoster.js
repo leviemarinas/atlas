@@ -435,7 +435,7 @@ export const employeeGroups = Object.freeze(['All Employees', 'Rank and File', '
 export const departments = Object.freeze([...new Set(employeeRoster.map(employee => employee.department))]);
 
 /** Payment modes a payroll transaction may be created for. */
-export const paymentModes = Object.freeze(['Daily', 'Weekly', 'Bi-weekly', 'Semi-monthly', 'Monthly']);
+export const paymentModes = Object.freeze(['Daily', 'Weekly', 'Bi-weekly', 'Four-weekly', 'Semi-monthly', 'Monthly']);
 
 /** Employment statuses the population filter reads (Annex C 3.l). */
 export const employmentStatuses = Object.freeze(['Active', 'On Hold', 'Resigned', 'Inactive']);

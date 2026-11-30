@@ -32,7 +32,14 @@ function excelSerialToDate(serial, format) {
  *                     contains "date" are converted if Excel stored them as a date number
  * @returns { headers, rows } or { error } with a message the user can act on
  */
+/** Uploads are Excel workbooks of 25 MB or less (agreed 25 Nov 2026). */
+export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+/** Cell content that could run as script or as a spreadsheet formula when the file is opened again; such a file is rejected. */
+export const UNSAFE_CELL = /<\s*\/?\s*(script|iframe|object|embed)\b|javascript:|^\s*[=+@]|^\s*-\s*[A-Za-z(]/i;
+
 export async function readTable(file, headerNames, { columnsHint = '', dateFormat = 'us' } = {}) {
+  if (file && Number(file.size) > MAX_UPLOAD_BYTES) return { error: 'The file is larger than 25 MB. Upload an Excel file of 25 MB or less.' };
+  if (file?.name && !/\.xlsx?$/i.test(file.name)) return { error: 'Only Excel files (.xlsx) can be uploaded.' };
   let grid;
   try { grid = await readFirstSheet(file); } catch (problem) {
     return { error: problem.message === 'LEGACY_XLS'
@@ -43,14 +50,23 @@ export async function readTable(file, headerNames, { columnsHint = '', dateForma
   if (at < 0) return { error: `No column headers were found.${columnsHint ? ` ${columnsHint}` : ''}` };
   const headers = grid[at].map(clean);
   const dateColumns = headers.map(header => /date/i.test(header));
-  const rows = grid.slice(at + 1)
-    .filter(row => row.some(cell => clean(cell)))
-    .map(row => headers.map((_, column) => {
-      const value = clean(row[column]);
-      return dateColumns[column] && /^\d{5}(\.\d+)?$/.test(value) ? excelSerialToDate(value, dateFormat) : value;
-    }));
+  // Each row keeps its row number in the workbook, so an error names the row the user sees in Excel.
+  const kept = grid.map((row, index) => ({ row, number: index + 1 })).slice(at + 1).filter(({ row }) => row.some(cell => clean(cell)));
+  const rows = kept.map(({ row }) => headers.map((_, column) => {
+    const value = clean(row[column]);
+    return dateColumns[column] && /^\d{5}(\.\d+)?$/.test(value) ? excelSerialToDate(value, dateFormat) : value;
+  }));
   if (!rows.length) return { error: 'The file has no rows to import.' };
-  return { headers, rows };
+  const rowNumbers = kept.map(item => item.number);
+  const codeColumn = headers.findIndex(header => ['employee code', 'employeecode'].includes(header.toLowerCase()));
+  for (let index = 0; index < rows.length; index += 1) {
+    const column = rows[index].findIndex(value => UNSAFE_CELL.test(value));
+    if (column >= 0) {
+      const code = codeColumn >= 0 ? rows[index][codeColumn] : '';
+      return { error: `Row ${rowNumbers[index]}${code ? ` (employee ${code})` : ''}: ${headers[column] || 'a cell'} has script or formula content, which is not accepted. Remove it and upload the file again.` };
+    }
+  }
+  return { headers, rows, rowNumbers };
 }
 
 const csvCell = value => `"${String(value ?? '').replaceAll('"', '""')}"`;

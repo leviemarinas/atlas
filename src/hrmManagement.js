@@ -32,18 +32,25 @@ export const managementGroups = Object.freeze([
  * Expense Management landing page.
  */
 export const managementScreens = Object.freeze([
-  { key: 'time-correction-approval', group: 'time-management', kind: 'request', application: 'time-correction', title: 'Time In/Out Correction Manage & Approval', icon: 'clock-clockwise' },
-  { key: 'overtime-approval', group: 'time-management', kind: 'request', application: 'overtime', title: 'Overtime Manage & Approval', icon: 'clock-plus' },
-  { key: 'ot-offset-approval', group: 'time-management', kind: 'request', application: 'ot-offset', title: 'Offset of OT & Time Off Manage & Approval', icon: 'clock-counter' },
+  // Atlas keeps a separate Approval and Management screen per request type; the Offset of OT, Assign Subordinate Shift
+  // and Management and Approval screens were retired in Atlas on 3 Nov 2026. Approving still posts the same way.
+  { key: 'time-correction-approval', group: 'time-management', column: 'Approvals', kind: 'request', mode: 'approval', application: 'time-correction', title: 'Time-In/Out Correction Approval', icon: 'clock-clockwise' },
+  { key: 'time-correction-management', group: 'time-management', column: 'Management', kind: 'request', mode: 'management', application: 'time-correction', title: 'Time-In/Out Correction Management', icon: 'clock-clockwise' },
+  { key: 'overtime-approval', group: 'time-management', column: 'Approvals', kind: 'request', mode: 'approval', application: 'overtime', title: 'Overtime Request Approval', icon: 'clock-plus' },
+  { key: 'overtime-management', group: 'time-management', column: 'Management', kind: 'request', mode: 'management', application: 'overtime', title: 'Overtime Request Management', icon: 'clock-plus' },
 
-  { key: 'leave-approval', group: 'leave-management', kind: 'request', application: 'leave', title: 'Leave Manage & Approval', icon: 'suitcase' },
-  { key: 'time-off-approval', group: 'leave-management', kind: 'request', application: 'time-off', title: 'Time Off Manage & Approval', icon: 'calendar-x' },
-  { key: 'management-leave-approval', group: 'leave-management', kind: 'leave-summary', title: 'Management and Approval', cardLabel: 'Management and Approval (Leave Summary)', icon: 'users' },
+  { key: 'leave-approval', group: 'leave-management', column: 'Approvals', kind: 'request', mode: 'approval', application: 'leave', title: 'Leave Approval', icon: 'suitcase' },
+  { key: 'leave-request-management', group: 'leave-management', column: 'Management', kind: 'request', mode: 'management', application: 'leave', title: 'Leave Management', icon: 'suitcase' },
+  { key: 'time-off-approval', group: 'leave-management', column: 'Approvals', kind: 'request', mode: 'approval', application: 'time-off', title: 'Time Off Approval', icon: 'calendar-x' },
+  { key: 'time-off-management', group: 'leave-management', column: 'Management', kind: 'request', mode: 'management', application: 'time-off', title: 'Time Off Management', icon: 'calendar-x' },
+  { key: 'time-off-summary-report', group: 'leave-management', column: 'Management', kind: 'time-off-summary', title: 'Time Off Summary Report', icon: 'calendar-x' },
 
-  { key: 'shift-change-approval', group: 'work-shift-management', kind: 'request', application: 'shift-change', title: 'Shift Change Manage & Approval', icon: 'calendar-clock' },
-  { key: 'shift-assignment', group: 'work-shift-management', kind: 'shift-assignment', title: 'Shift Assignment (Assign Subordinate)', icon: 'clock-counter' },
-  { key: 'transfer-approval', group: 'work-shift-management', kind: 'request', application: 'transfer', title: 'Transfer Request Manage & Approval', icon: 'arrows-left-right' },
-  { key: 'official-business-approval', group: 'work-shift-management', kind: 'request', application: 'official-business', title: 'Official Business Manage & Approval', icon: 'briefcase' },
+  { key: 'shift-change-approval', group: 'work-shift-management', column: 'Approvals', kind: 'request', mode: 'approval', application: 'shift-change', title: 'Shift Change Approval', icon: 'calendar-clock' },
+  { key: 'shift-change-management', group: 'work-shift-management', column: 'Management', kind: 'request', mode: 'management', application: 'shift-change', title: 'Shift Change Management', icon: 'calendar-clock' },
+  { key: 'transfer-approval', group: 'work-shift-management', column: 'Approvals', kind: 'request', mode: 'approval', application: 'transfer', title: 'Transfer Request Approval', icon: 'arrows-left-right' },
+  { key: 'transfer-management', group: 'work-shift-management', column: 'Management', kind: 'request', mode: 'management', application: 'transfer', title: 'Transfer Request Management', icon: 'arrows-left-right' },
+  { key: 'official-business-approval', group: 'work-shift-management', column: 'Approvals', kind: 'request', mode: 'approval', application: 'official-business', title: 'Official Business Approval', icon: 'briefcase' },
+  { key: 'official-business-management', group: 'work-shift-management', column: 'Management', kind: 'request', mode: 'management', application: 'official-business', title: 'Official Business Management', icon: 'briefcase' },
 
   { key: 'reimbursement-approval', group: 'expense-management', column: 'Approvals', kind: 'reimbursement-approval', title: 'Expense/Reimbursement Manage & Approval', cardLabel: 'Expense/Reimbursement Approval', icon: 'receipt' },
   { key: 'cash-advance-approval', group: 'expense-management', column: 'Approvals', kind: 'cash-advance-approval', title: 'Cash Advance Approval', icon: 'cash' },

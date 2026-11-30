@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Bell, CaretDown, Clock, Cube, CurrencyCircleDollar, Gear, House, MagnifyingGlass, PlayCircle, SignOut, Sparkle, Tray, Users } from '@phosphor-icons/react';
+import { MyProfileDialog } from './atlasCore/MyProfile.jsx';
 import { PA_ADMIN_NAME, PA_USER_NAME, RoleSwitch, SIGNED_IN_NAME, SUPERADMIN_NAME, useRole } from './RoleContext';
 import { canAccessModule, companiesFor, PA_ROLES } from './moduleAccess';
 import { readCompanies } from './companyRepository';
@@ -52,6 +53,8 @@ export function Topbar({ company, companies = [], onSelectCompany, profileName =
   const shownName = isPaSuperAdmin ? SUPERADMIN_NAME : isPaAdminSeat ? PA_ADMIN_NAME : isPaUserSeat ? PA_USER_NAME : profileName;
   const shownInitials = isPaSuperAdmin ? 'MS' : isPaAdminSeat ? 'PR' : isPaUserSeat ? 'CM' : profileInitials;
   const [open, setOpen] = useState(false);
+  const [profileMenu, setProfileMenu] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
   // Read the repository when the menu opens so companies onboarded in another
   // workspace during this session are immediately selectable.
   const [live, setLive] = useState(null);
@@ -83,7 +86,11 @@ export function Topbar({ company, companies = [], onSelectCompany, profileName =
         <button className="icon-button notification" aria-label="Notifications" onClick={onNotifications}><Bell /></button>
         {onAnnouncements && <button className="icon-button" aria-label="Announcements" onClick={onAnnouncements}><Tray /></button>}
         <div className="avatar">{shownInitials}</div>
-        <button className="profile">{shownName} <CaretDown weight="bold" /></button>
+        <div className="menu-anchor">
+          <button className="profile" onClick={() => setProfileMenu(value => !value)} aria-haspopup="menu" aria-expanded={profileMenu}>{shownName} <CaretDown weight="bold" /></button>
+          {profileMenu && <div className="company-switch-menu" role="menu" style={{ right: 0, left: 'auto' }}><button role="menuitem" onClick={() => { setProfileMenu(false); setProfileOpen(true); }}><span><strong>My Profile</strong><small>Approval Delegations, Security</small></span></button></div>}
+        </div>
+        {profileOpen && <MyProfileDialog onClose={() => setProfileOpen(false)} />}
       </div>
     </header>
   );

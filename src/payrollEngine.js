@@ -49,6 +49,7 @@ import {
   bracketFor,
   graduatedTax,
   rateContribution,
+  deMinimisRules,
   splitDeMinimis,
   sssContribution,
 } from './statutorySchedules.js';
@@ -94,7 +95,8 @@ export function workingDaysBetween(startIso, endIso) {
 }
 
 /** Payroll periods in a year for each payment mode; the tax table agrees. */
-export const PERIODS_PER_YEAR = Object.freeze({ Daily: 313, Weekly: 52, 'Bi-weekly': 26, 'Semi-monthly': 24, Monthly: 12 });
+// Four-weekly pays every 28 days: 13 payrolls a year.
+export const PERIODS_PER_YEAR = Object.freeze({ Daily: 313, Weekly: 52, 'Bi-weekly': 26, 'Four-weekly': 13, 'Semi-monthly': 24, Monthly: 12 });
 
 /** Collect as much of the month's contribution as take-home pay allows in the first payroll; the balance follows. */
 export const STATUTORY_MAX_FIRST = 'Maximum in the first payroll, balance in the next';
@@ -428,11 +430,81 @@ export function eligibilityFor(employee, transaction) {
  * record is the only source: nothing here is stored, so a corrected punch
  * changes the payroll line the next time the run is recalculated.
  */
-export function attendanceFor(timeLogs = [], employeeId, transaction) {
-  const rows = timeLogs.filter(row => row.employeeId === employeeId
+/** Minutes after midnight of an "HH:MM" or "HH:MM:SS" time; null when blank. */
+const minutesOfDay = value => {
+  const match = /^(\d{1,2}):(\d{2})/.exec(String(value || '').trim());
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+};
+
+/** Late and undertime minutes under a Rounding Rule. Round down / Round up work in 15-minute blocks. */
+export function roundAttendanceMinutes(minutes, rule = 'None') {
+  const value = Math.max(0, number(minutes));
+  if (!value) return 0;
+  if (rule === 'Nearest 5 minutes') return Math.round(value / 5) * 5;
+  if (rule === 'Nearest 15 minutes') return Math.round(value / 15) * 15;
+  if (rule === 'Round down') return Math.floor(value / 15) * 15;
+  if (rule === 'Round up') return Math.ceil(value / 15) * 15;
+  return value;
+}
+
+/**
+ * The Time & Attendance policy (Services Information › Payroll) for one employee on a date: the Active policies
+ * in effect that cover the employee, combined by Policy Type — the schedule from Work Hours or Shift Schedule
+ * (Flexible Time when that is all there is), and the break, core hours and rounding from their own policy types
+ * when the company set those up separately. Null when no schedule policy applies, so the recorded minutes stand.
+ */
+export function timePolicyFor(configs = [], employee = {}, onIso = '') {
+  const applicable = (configs || [])
+    .filter(row => (row.status || 'Active') === 'Active')
+    .filter(row => { const from = toIsoDate(row.effectiveDate); return !from || !onIso || from <= onIso; })
+    .filter(row => coversEmployee(row.applicability, employee))
+    .sort((a, b) => String(toIsoDate(b.effectiveDate)).localeCompare(String(toIsoDate(a.effectiveDate))));
+  const ofType = (...types) => applicable.find(row => types.includes(row.type));
+  const schedule = ofType('Work Hours', 'Shift Schedule') || ofType('Flexible Time');
+  if (!schedule) return null;
+  const breaks = ofType('Break Hours') || schedule;
+  const core = ofType('Core Hours') || schedule;
+  const rounding = ofType('Rounding') || schedule;
+  return {
+    code: schedule.code, name: schedule.name, flexible: schedule.type === 'Flexible Time',
+    start: minutesOfDay(schedule.startTime), end: minutesOfDay(schedule.endTime),
+    breakMinutes: number(breaks.breakMinutes), coreHours: number(core.coreHours), graceMinutes: number(schedule.graceMinutes),
+    roundingRule: rounding.roundingRule || 'None', approvalRequired: schedule.approvalRequired !== 'No',
+    sources: [...new Set([schedule, breaks, core, rounding].map(row => row.code))],
+  };
+}
+
+export function attendanceFor(timeLogs = [], employeeId, transaction, policy = null) {
+  const logged = timeLogs.filter(row => row.employeeId === employeeId
     && withinPeriod(row.date, transaction.timekeepingStart, transaction.timekeepingEnd));
+  // With a Time & Attendance policy, a day with both punches is measured against the company schedule: late
+  // after the Start Time (none within the Grace Minutes; the whole lateness once past them), undertime before
+  // the End Time, the Break Minutes taken off the hours worked, and the Rounding Rule on late and undertime.
+  // Flexible Time has no late: a day short of the Core Hours is undertime instead.
+  const rows = !policy ? logged : logged.map(row => {
+    const timeIn = minutesOfDay(row.timeIn); let timeOut = minutesOfDay(row.timeOut);
+    if (row.status === 'Absent' || row.status === 'On Leave' || timeIn === null || timeOut === null) return row;
+    if (timeOut < timeIn) timeOut += 24 * 60;
+    const worked = Math.max(0, timeOut - timeIn - policy.breakMinutes);
+    let late = 0; let under = 0;
+    if (policy.flexible || policy.start === null || policy.end === null) {
+      under = policy.coreHours ? Math.max(0, policy.coreHours * 60 - worked) : 0;
+    } else {
+      const end = policy.end < policy.start ? policy.end + 24 * 60 : policy.end;
+      const lateBy = Math.max(0, timeIn - policy.start);
+      late = lateBy > policy.graceMinutes ? lateBy : 0;
+      under = Math.max(0, end - timeOut);
+    }
+    late = roundAttendanceMinutes(late, policy.roundingRule);
+    under = roundAttendanceMinutes(under, policy.roundingRule);
+    return { ...row, tardinessMinutes: late, undertimeMinutes: under, workedHours: round2(worked / 60), status: late ? 'Late' : under ? 'Undertime' : 'Present', policyCode: policy.code };
+  });
   const overtimeByType = {};
-  rows.filter(row => row.overtimeStatus === 'Approved' && number(row.overtimeHours) > 0).forEach(row => {
+  // Overtime counts once approved; a policy with Approval Required? No counts it unless it was turned down.
+  const countsAsOvertime = row => (policy && !policy.approvalRequired
+    ? !['Rejected', 'Disapproved', 'Denied', 'Cancelled'].includes(row.overtimeStatus)
+    : row.overtimeStatus === 'Approved');
+  rows.filter(row => countsAsOvertime(row) && number(row.overtimeHours) > 0).forEach(row => {
     const type = row.overtimeType || 'Regular';
     overtimeByType[type] = round2((overtimeByType[type] || 0) + number(row.overtimeHours));
   });
@@ -458,6 +530,7 @@ export function attendanceFor(timeLogs = [], employeeId, transaction) {
     unpaidLeaveDays: leaveRows.filter(row => !paidLeaveTypes.includes(row.leaveType)).length,
     leaveDays: leaveRows.length,
     rows,
+    ...(policy ? { policy } : {}),
   };
 }
 
@@ -469,6 +542,84 @@ export function attendanceFor(timeLogs = [], employeeId, transaction) {
  * entries encoded or uploaded onto the line. A monthly earning is divided by
  * the number of payroll periods in a month; a one-time earning is paid whole.
  */
+/**
+ * How much of the remaining non-taxable Bonus Threshold one bonus may use, from its Bonus Configuration.
+ * Taxable: none. Non-taxable with Threshold Splitting: Percentage of what remains, or a peso Amount capped at
+ * what remains. No configuration or no splitting value: all of what remains (the standard treatment).
+ */
+export function bonusAllowance(setup, available) {
+  const left = Math.max(0, number(available));
+  if (!setup) return { limit: left, detail: '' };
+  if (setup.taxability === 'Taxable') return { limit: 0, taxableBonus: true, detail: `${setup.name} is configured as a Taxable bonus, so it uses none of the threshold` };
+  const raw = String(setup.thresholdSplitting ?? '').trim();
+  if (!raw || !Number.isFinite(Number(raw))) return { limit: left, detail: '' };
+  const value = Math.max(0, Number(raw));
+  if ((setup.thresholdSplittingType || 'Percentage') === 'Amount') {
+    const limit = round2(Math.min(value, left));
+    return { limit, detail: `Threshold Splitting ₱${value.toLocaleString()} of the ₱${round2(left).toLocaleString()} remaining → ₱${limit.toLocaleString()} non-taxable at most` };
+  }
+  if (value >= 100) return { limit: left, detail: '' };
+  const limit = round2(left * value / 100);
+  return { limit, detail: `Threshold Splitting ${value}% of the ₱${round2(left).toLocaleString()} remaining → ₱${limit.toLocaleString()} non-taxable at most` };
+}
+
+/**
+ * One Auto-compute earning for one employee and period (Earning Configuration, 30 Oct 2026).
+ * Basis: Current or Previous Basic Pay (monthly), Current or Previous Taxable Variable Allowance (the employee's
+ * Variable Allowance entry of that name, as a monthly amount) or Amount (a rate per Unit). Unit: Daily, Hourly or
+ * Per Minute. Work Days: the earning's own, else the employee's. Units: by Earning Type — absences, lates, undertime
+ * or overtime for those types, otherwise the days (or hours) worked in the cut-off, or the working days of the
+ * period when there is no timekeeping for the employee.
+ */
+export function autoComputeEarning({ setup = {}, item = {}, employee = {}, pay = {}, attendance = {}, monthlyRate = 0, factorDays = 261, workHours = 8, periodWorkingDays = 0 } = {}) {
+  const unit = setup.unit || 'Daily';
+  const workDays = number(setup.workDays) || factorDays || 261;
+  const hours = workHours || 8;
+  const basis = setup.computationBasis;
+  let monthly = null; let rate = null; let basisLabel = basis;
+  const allowanceMonthly = row => {
+    const amount = number(row.amount); const days = number(row.workDays) || workDays; const perDay = number(row.workHours) || hours;
+    return row.unitBasis === 'Daily' ? amount * days / 12 : row.unitBasis === 'Hourly' ? amount * perDay * days / 12 : amount;
+  };
+  if (basis === 'Amount') {
+    rate = number(setup.defaultAmount) || number(item.monthlyAmount);
+    basisLabel = `Amount per ${unit === 'Per Minute' ? 'minute' : unit === 'Hourly' ? 'hour' : 'day'}`;
+    if (!rate) return { problem: 'the Computation Basis is Amount but no Amount is set in Earning Configuration.' };
+  } else if (basis === 'Current Basic Pay') {
+    monthly = number(monthlyRate);
+  } else if (basis === 'Previous Basic Pay') {
+    monthly = number(pay.previousMonthlyRate);
+    if (!monthly) return { problem: 'the Computation Basis is Previous Basic Pay but the employee has no earlier Basic Pay entry.' };
+  } else if (/Variable Allowance/.test(basis || '')) {
+    const entries = (employee.variableAllowanceEntries || []).filter(row => row.name === setup.variableAllowance)
+      .sort((a, b) => String(toIsoDate(a.effectiveDate || a.dateCreated)).localeCompare(String(toIsoDate(b.effectiveDate || b.dateCreated))));
+    const entry = /^Previous/.test(basis) ? entries[entries.length - 2] : entries[entries.length - 1];
+    if (!entry) return { problem: `the Computation Basis is ${basis} but the employee has no ${/^Previous/.test(basis) ? 'earlier ' : ''}${setup.variableAllowance || 'Variable Allowance'} entry in the Employee Masterfile.` };
+    monthly = allowanceMonthly(entry);
+    basisLabel = `${basis.replace(' per EE 201 Setup', '')}: ${setup.variableAllowance}`;
+  } else {
+    return { problem: `the Computation Basis ${basis} is not one payroll can compute.` };
+  }
+  if (rate === null) {
+    const daily = monthly * 12 / workDays;
+    rate = unit === 'Per Minute' ? daily / hours / 60 : unit === 'Hourly' ? daily / hours : daily;
+    basisLabel = `${basisLabel} ₱${round2(monthly).toLocaleString()} × 12 ÷ ${workDays} days${unit === 'Daily' ? '' : ` ÷ ${hours} hours`}${unit === 'Per Minute' ? ' ÷ 60' : ''}`;
+  }
+  // The units of the period, in days, hours and minutes, for the kind of earning this is.
+  const type = String(setup.type || '');
+  const hasTimekeeping = (attendance.rows || []).length > 0;
+  let days; let hoursOf; let minutes;
+  if (/^Absen|Absences Adjustment/.test(type)) { days = number(attendance.absentDays); hoursOf = days * hours; minutes = hoursOf * 60; }
+  else if (/^Late|Lates Adjustment/.test(type)) { minutes = number(attendance.tardinessMinutes); hoursOf = minutes / 60; days = hoursOf / hours; }
+  else if (/Undertime/.test(type)) { minutes = number(attendance.undertimeMinutes); hoursOf = minutes / 60; days = hoursOf / hours; }
+  else if (/Overtime/.test(type)) { hoursOf = number(attendance.overtimeHours); minutes = hoursOf * 60; days = hoursOf / hours; }
+  else if (hasTimekeeping) { days = number(attendance.daysWorked) + number(attendance.paidLeaveDays); hoursOf = number(attendance.hoursWorked) || days * hours; minutes = hoursOf * 60; }
+  else { days = number(periodWorkingDays); hoursOf = days * hours; minutes = hoursOf * 60; }
+  const units = round2(unit === 'Per Minute' ? minutes : unit === 'Hourly' ? hoursOf : days);
+  const unitLabel = unit === 'Per Minute' ? 'minutes' : unit === 'Hourly' ? 'hours' : 'days';
+  return { units, unitLabel, rate: Number(rate.toFixed(4)), basisLabel };
+}
+
 export function earningItemsFor({ salary, registerEarnings = [], manual = [], transaction, employee, resolveBound = null, rounding = DEFAULT_ROUNDING }) {
   const roundEarning = value => roundTo(value, rounding.earnings);
   const periodsPerMonth = PERIODS_PER_YEAR[transaction.paymentMode] / 12;
@@ -498,8 +649,25 @@ export function earningItemsFor({ salary, registerEarnings = [], manual = [], tr
       frequency: row.frequency,
       amount: perPeriod(row.earningsAmount, row.frequency),
       monthlyAmount: number(row.earningsAmount),
+      ...(row.autoCompute ? { autoCompute: true } : {}),
       source: 'Employee salary record',
+      ...(row.deMinimisBenefit ? { deMinimisBenefit: row.deMinimisBenefit } : {}),
     }));
+  // An earning effective before its Start month pays retro pay in the first payroll of the Start month, for the
+  // periods between the Effectivity Date and the Start month (a recurring per-payroll or monthly earning only).
+  const periodFrom = toIsoDate(transaction.periodStart); const periodTo = toIsoDate(transaction.periodEnd);
+  const perYear = PERIODS_PER_YEAR[transaction.paymentMode] || 24;
+  const retro = (salary?.earnings || [])
+    .filter(row => row.retroFrom && row.periodStart && periodFrom && periodTo && toIsoDate(row.periodStart) >= periodFrom && toIsoDate(row.periodStart) <= periodTo)
+    .filter(row => ['Semi-monthly', 'Monthly'].includes(row.frequency) && row.classification !== 'Taxable Basic' && row.classification !== 'Taxable Bonus')
+    .map(row => {
+      const days = (Date.parse(`${toIsoDate(row.periodStart)}T00:00:00Z`) - Date.parse(`${toIsoDate(row.retroFrom)}T00:00:00Z`)) / 86400000;
+      const periods = Math.max(0, Math.round(days / (365 / perYear)));
+      return { code: `${row.earningCode}-RETRO`, name: `${row.earningName} (retro)`, classification: row.classification, frequency: row.frequency,
+        amount: perPeriod(row.earningsAmount, row.frequency) * periods, monthlyAmount: 0, source: `Retro pay for ${periods} period${periods === 1 ? '' : 's'} from ${toIsoDate(row.retroFrom)}` };
+    })
+    .filter(row => row.amount > 0);
+  recurring.push(...retro);
 
   const assigned = registerEarnings
     .filter(row => (row.status || 'Active') === 'Active')
@@ -524,7 +692,7 @@ export function earningItemsFor({ salary, registerEarnings = [], manual = [], tr
     ...recurring.map(row => priceByBinding(row, resolveBound)).map(row => ({ ...row, amount: roundEarning(row.amount) })),
     ...assigned.map(row => priceByBinding(row, resolveBound)).map(row => ({ ...row, amount: roundEarning(row.amount) })),
     ...manual.map(row => ({ ...row, source: row.source || 'Encoded on the transaction' })),
-  ].filter(row => row.amount !== 0 || row.boundProblem);
+  ].filter(row => row.amount !== 0 || row.boundProblem || row.autoCompute);
 }
 
 /**
@@ -827,7 +995,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   // the period (Timekeeping), then the pay record, then the company default.
   const factorDays = number(pay.factorDays) || number(config.workDaysPerYear) || 261;
   const shift = shiftFor(context.shiftAssignments, employee.employeeId, transaction.periodEnd);
-  const workHours = number(shift?.workHours) || number(pay.workHoursPerDay) || number(config.workHoursPerDay) || 8;
+  const workHours = number(shift?.workHours) || number(pay.workHoursPerDay) || number(timePolicyFor(context.serviceConfig?.timeAttendance, employee, toIsoDate(transaction.timekeepingEnd || transaction.periodEnd))?.coreHours) || number(config.workHoursPerDay) || 8;
   const monthlyRate = number(basicRecord.monthlyRate) || number(pay.monthlyRate);
   if (!monthlyRate && employee.addedInMasterfile) exceptions.push({ severity: 'Warning', message: 'No basic pay yet. Enter it in Employee Masterfile › Payroll Items › Basic Pay.' });
   const dailyRate = record({
@@ -841,8 +1009,31 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   });
   const minuteRate = record({ code: 'BAS-003', category: 'Basic Pay', inputs: { hourly_rate: hourlyRate }, detail: 'Hourly rate ÷ 60' });
 
+  // Earnings set to "Included in computing the daily/hourly rate" (Earning Configuration, 30 Oct 2026) — for example a
+  // De Minimis or other non-taxable amount that is really part of pay — raise the rate that absences, tardiness,
+  // undertime and overtime are priced at. Basic pay itself still comes from the basic rate.
+  const includedInRate = (salary?.earnings || [])
+    .filter(row => row.classification !== 'Taxable Basic' && row.classification !== 'Taxable Bonus' && !row.autoCompute)
+    .filter(row => (context.serviceConfig?.earnings || []).some(setup => (setup.code === row.earningCode || setup.name === row.earningName) && setup.includedInRate === 'Yes'))
+    .filter(row => withinPeriod(transaction.periodEnd, row.periodStart, row.periodEnd))
+    .map(row => ({ name: row.earningName, monthly: ['One-time', 'Once', 'Annually', 'Annual', 'Quarterly'].includes(row.frequency) ? 0 : row.frequency === 'Semi-monthly' ? number(row.earningsAmount) * PERIODS_PER_YEAR[transaction.paymentMode] / 12 : number(row.earningsAmount) }))
+    .filter(row => row.monthly > 0);
+  const includedMonthly = round2(sum(includedInRate, row => row.monthly));
+  const rateDaily = includedMonthly ? round2((monthlyRate + includedMonthly) * 12 / factorDays) : dailyRate;
+  const rateHourly = includedMonthly ? round2(rateDaily / workHours) : hourlyRate;
+  if (includedMonthly) {
+    record({ code: 'BAS-001', label: 'Daily rate for attendance and overtime', category: 'Basic Pay', amount: rateDaily, evaluate: false,
+      inputs: { monthly_basic: round2(monthlyRate + includedMonthly), factor_days: factorDays },
+      detail: `(Monthly ${monthlyRate.toLocaleString()} + ${includedInRate.map(row => `${row.name} ${row.monthly.toLocaleString()}`).join(' + ')}) × 12 ÷ ${factorDays} factor days`,
+      source: 'Earning Configuration › Included in computing the daily/hourly rate' });
+  }
+
   /* 2 — attendance -------------------------------------------------------- */
-  const attendance = attendanceFor(context.timeLogs || [], employee.employeeId, transaction);
+  const timePolicy = timePolicyFor(context.serviceConfig?.timeAttendance, employee, toIsoDate(transaction.timekeepingEnd || transaction.periodEnd));
+  const attendance = attendanceFor(context.timeLogs || [], employee.employeeId, transaction, timePolicy);
+  if (timePolicy && attendance.rows.length) {
+    exceptions.push({ severity: 'Info', message: `Attendance measured against ${timePolicy.sources.join(', ')} (${timePolicy.name}): ${timePolicy.flexible ? `flexible, ${timePolicy.coreHours} core hours` : `${String(Math.floor(timePolicy.start / 60)).padStart(2, '0')}:${String(timePolicy.start % 60).padStart(2, '0')}–${String(Math.floor(timePolicy.end / 60)).padStart(2, '0')}:${String(timePolicy.end % 60).padStart(2, '0')}, ${timePolicy.graceMinutes} grace minutes`}, ${timePolicy.breakMinutes} break minutes, rounding ${timePolicy.roundingRule}.` });
+  }
   const periodWorkingDays = workingDaysBetween(transaction.periodStart, transaction.periodEnd) || 1;
 
   /* 3 — basic pay --------------------------------------------------------- */
@@ -883,7 +1074,12 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     basicPay = roundTo(hourlyRate * hours, rounding.basicPay);
     record({ code: 'PRT-001', category: 'Basic Pay', inputs: { part_time_hours: hours, hourly_rate: hourlyRate }, detail: `${hours} rendered hours × hourly rate`, source: 'Timekeeping punch record' });
   } else {
-    const full = record({ code: 'ERN-001', category: 'Basic Pay', inputs: { monthly_basic: monthlyRate }, detail: `Monthly rate ÷ ${PERIODS_PER_YEAR[transaction.paymentMode] / 12} periods per month` });
+    // ERN-001 publishes the semi-monthly split (÷ 2). Weekly, Bi-weekly and Four-weekly payrolls take the monthly
+    // rate × 12 ÷ their payrolls a year (52, 26, 13), so a year of them still pays twelve months.
+    const perMonth = PERIODS_PER_YEAR[transaction.paymentMode] / 12;
+    const full = transaction.paymentMode === 'Semi-monthly' || transaction.paymentMode === 'Monthly' || !perMonth
+      ? record({ code: 'ERN-001', category: 'Basic Pay', inputs: { monthly_basic: monthlyRate }, detail: `Monthly rate ÷ ${PERIODS_PER_YEAR[transaction.paymentMode] / 12} periods per month` })
+      : record({ code: 'ERN-001', category: 'Basic Pay', amount: roundTo(monthlyRate / perMonth, rounding.basicPay), evaluate: false, inputs: { monthly_basic: monthlyRate }, detail: `Monthly rate × 12 ÷ ${PERIODS_PER_YEAR[transaction.paymentMode]} ${transaction.paymentMode} payrolls a year` });
     basicPay = transaction.paymentMode === 'Monthly' ? monthlyRate : full;
     if (prorated && config.computeBasicPayAdjustment !== false) {
       const factor = payableDays / periodWorkingDays;
@@ -933,21 +1129,21 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   }
 
   if (priceAttendance && adjust.absences && attendance.absentDays > 0 && pay.absenceClassification !== 'Exempt') {
-    const amount = record({ code: 'DED-001', category: 'Deductions', inputs: { daily_rate: dailyRate, absent_days: attendance.absentDays }, detail: `${attendance.absentDays} unpaid ${attendance.absentDays === 1 ? 'absence' : 'absences'} in the timekeeping cutoff`, source: 'Timekeeping punch record' });
+    const amount = record({ code: 'DED-001', category: 'Deductions', inputs: { daily_rate: rateDaily, absent_days: attendance.absentDays }, detail: `${attendance.absentDays} unpaid ${attendance.absentDays === 1 ? 'absence' : 'absences'} in the timekeeping cutoff`, source: 'Timekeeping punch record' });
     attendanceItems.push({ code: 'ATT-ABS', name: 'Absences', group: 'Deduction', kind: 'Attendance', due: amount, outstanding: amount, rank: 90, canAdjust: true, source: 'Timekeeping' });
   }
   if (priceAttendance && attendance.unpaidLeaveDays > 0) {
     // Leave without pay is an unworked day the employee filed for, so it is
     // priced like an absence rather than being silently paid.
-    const amount = record({ code: 'DED-001', label: 'Leave without pay', category: 'Deductions', inputs: { daily_rate: dailyRate, absent_days: attendance.unpaidLeaveDays }, detail: `${attendance.unpaidLeaveDays} approved unpaid leave ${attendance.unpaidLeaveDays === 1 ? 'day' : 'days'}`, source: 'Timekeeping punch record' });
+    const amount = record({ code: 'DED-001', label: 'Leave without pay', category: 'Deductions', inputs: { daily_rate: rateDaily, absent_days: attendance.unpaidLeaveDays }, detail: `${attendance.unpaidLeaveDays} approved unpaid leave ${attendance.unpaidLeaveDays === 1 ? 'day' : 'days'}`, source: 'Timekeeping punch record' });
     attendanceItems.push({ code: 'ATT-LWOP', name: 'Leave without pay', group: 'Deduction', kind: 'Attendance', due: amount, outstanding: amount, rank: 93, canAdjust: false, source: 'Timekeeping' });
   }
   if (priceAttendance && adjust.late && attendance.tardinessMinutes > 0 && pay.tardinessClassification !== 'Exempt') {
-    const amount = record({ code: 'DED-002', category: 'Deductions', inputs: { hourly_rate: hourlyRate, late_minutes: attendance.tardinessMinutes }, detail: `${attendance.tardinessMinutes} late minutes × per-minute rate`, source: 'Timekeeping punch record' });
+    const amount = record({ code: 'DED-002', category: 'Deductions', inputs: { hourly_rate: rateHourly, late_minutes: attendance.tardinessMinutes }, detail: `${attendance.tardinessMinutes} late minutes × per-minute rate`, source: 'Timekeeping punch record' });
     attendanceItems.push({ code: 'ATT-LATE', name: 'Tardiness', group: 'Deduction', kind: 'Attendance', due: amount, outstanding: amount, rank: 91, canAdjust: true, source: 'Timekeeping' });
   }
   if (priceAttendance && adjust.undertime && attendance.undertimeMinutes > 0 && pay.undertimeClassification !== 'Exempt') {
-    const amount = record({ code: 'DED-003', category: 'Deductions', inputs: { hourly_rate: hourlyRate, undertime_minutes: attendance.undertimeMinutes }, detail: `${attendance.undertimeMinutes} undertime minutes × per-minute rate`, source: 'Timekeeping punch record' });
+    const amount = record({ code: 'DED-003', category: 'Deductions', inputs: { hourly_rate: rateHourly, undertime_minutes: attendance.undertimeMinutes }, detail: `${attendance.undertimeMinutes} undertime minutes × per-minute rate`, source: 'Timekeeping punch record' });
     attendanceItems.push({ code: 'ATT-UT', name: 'Undertime', group: 'Deduction', kind: 'Attendance', due: amount, outstanding: amount, rank: 92, canAdjust: true, source: 'Timekeeping' });
   }
 
@@ -959,8 +1155,8 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       const multiplier = [config.overtimeRates?.[type], overtimeSetup[type], OT_MULTIPLIERS[type], 1.25].map(Number).find(value => Number.isFinite(value) && value > 0);
       const code = type === 'Night Differential' ? 'ERN-003' : type === 'Holiday' ? 'ERN-006' : 'ERN-002';
       const amount = code === 'ERN-006'
-        ? record({ code, category: 'Earnings', inputs: { hourly_rate: hourlyRate, holiday_hours: hours, holiday_rate: multiplier }, detail: `${hours} holiday overtime hours at ${multiplier}×`, source: 'Timekeeping punch record' })
-        : record({ code, category: 'Earnings', inputs: { hourly_rate: hourlyRate, ot_hours: hours, ot_rate: multiplier, ...(code === 'ERN-003' ? { night_hours: hours } : {}) }, detail: `${hours} approved ${type.toLowerCase()} overtime hours at ${multiplier}×`, source: 'Timekeeping punch record' });
+        ? record({ code, category: 'Earnings', inputs: { hourly_rate: rateHourly, holiday_hours: hours, holiday_rate: multiplier }, detail: `${hours} holiday overtime hours at ${multiplier}×`, source: 'Timekeeping punch record' })
+        : record({ code, category: 'Earnings', inputs: { hourly_rate: rateHourly, ot_hours: hours, ot_rate: multiplier, ...(code === 'ERN-003' ? { night_hours: hours } : {}) }, detail: `${hours} approved ${type.toLowerCase()} overtime hours at ${multiplier}×`, source: 'Timekeeping punch record' });
       overtimeEarnings.push({ code: `OT-${type.slice(0, 3).toUpperCase()}`, name: `Overtime — ${type}`, classification: 'Taxable Allowance', amount, hours, multiplier, source: 'Timekeeping' });
     });
   }
@@ -1032,28 +1228,90 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   }), resolveScope, employee, outOfScope);
   configured.forEach(item => recordBinding(item, 'Earnings'));
   variableAllowanceItems.forEach(item => record({ code: 'ERN-004', label: item.name, category: 'Earnings', amount: item.amount, evaluate: false, inputs: { taxable_earnings: item.amount, days_worked: 0 }, detail: item.detail, source: 'Variable Allowance reference table' }));
-  const configuredForRun = adjustForRun(configured, 'Earning', 'amount');
+  // Earning Configuration › Auto-compute (agreed 30 Oct 2026). An earning the employee holds with no amount typed
+  // (or an Amount-basis earning the configuration gives everyone) is worked out here: the Computation Basis turned
+  // into a rate for the Unit (× 12 ÷ Work Days, ÷ hours a day, ÷ 60), times the units of the period. A typed amount
+  // always wins. Negative Computation reverses the sign, so positive units deduct and negative units give back.
+  const earningSetupOf = item => (context.serviceConfig?.earnings || []).find(row => row.code === item.code || row.name === item.name);
+  const computedEarnings = configured.map(item => {
+    if (!item.autoCompute) return item;
+    const setup = earningSetupOf(item);
+    if (!setup || setup.autoCompute !== 'Yes' || !setup.computationBasis) {
+      exceptions.push({ severity: 'Warning', message: `${item.name} has no amount and is not set to Auto-compute in Earning Configuration, so nothing was paid.` });
+      return { ...item, amount: 0 };
+    }
+    const result = autoComputeEarning({ setup, item, employee, pay, attendance, monthlyRate, factorDays, workHours, periodWorkingDays });
+    if (result.problem) { exceptions.push({ severity: 'Warning', message: `${item.name}: ${result.problem}` }); return { ...item, amount: 0 }; }
+    const product = record({
+      code: 'ERN-005', label: `${item.name} (auto-computed)`, category: 'Earnings',
+      inputs: { allowance_units: result.units, allowance_unit_rate: result.rate },
+      detail: `${result.units} ${result.unitLabel} × ₱${result.rate.toLocaleString(undefined, { maximumFractionDigits: 4 })} (${result.basisLabel})${setup.negativeComputation === 'Yes' ? ', Negative Computation' : ''}`,
+      source: 'Earning Configuration › Auto-compute',
+    });
+    const amount = roundTo((setup.negativeComputation === 'Yes' ? -1 : 1) * number(product), rounding.earnings);
+    return { ...item, amount, units: result.units, unitRate: result.rate, source: 'Auto-computed from Earning Configuration' };
+  });
+  const configuredForRun = adjustForRun(computedEarnings, 'Earning', 'amount');
   const monthIndex = Number(String(toIsoDate(transaction.periodEnd)).slice(5, 7)) || 1;
   const deMinimisVersion = schedules.deMinimis;
   const earnings = [];
+  // A De Minimis threshold belongs to the De Minimis Benefit, not to one earning: every earning tagged with the
+  // same benefit shares it (agreed 30 Oct 2026). The threshold is the one of the De Minimis Benefit set in
+  // Earning Configuration (by the earning's name when none is set).
+  const configuredRowOf = item => (context.serviceConfig?.earnings || []).find(row => (row.code === item.code || row.name === item.name));
+  const benefitOf = item => item.deMinimisBenefit || configuredRowOf(item)?.deMinimisBenefit || item.name;
+  const deMinimisItems = configuredForRun.filter(item => item.classification === 'De Minimis'
+    && !(config.zeroVariableAllowance && item.source === 'Employee salary record' && item.classification === 'Taxable Allowance'));
+  // Used Threshold before this payroll: what earlier payrolls paid under the benefit, counted per the Threshold Basis
+  // (the year for Annual, the month for Monthly, nothing for Per Payroll). Earlier payrolls are recorded under the
+  // benefit; ones saved before that are recorded under the earning's name, so those names are added too.
+  // Without any record it is estimated from the monthly amounts of the earnings sharing the benefit.
+  const priorUsed = (benefit, basis) => {
+    if (basis === 'Per Payroll') return 0;
+    if (!context.deMinimisUsed) {
+      if (basis === 'Monthly') return 0;
+      return round2(deMinimisItems.filter(other => benefitOf(other) === benefit)
+        .reduce((sum, other) => sum + number(other.monthlyAmount) * Math.max(0, monthIndex - 1), 0));
+    }
+    const names = new Set([benefit, ...deMinimisItems.filter(other => benefitOf(other) === benefit).map(other => other.name),
+      ...(context.serviceConfig?.earnings || []).filter(row => row.deMinimisBenefit === benefit).map(row => row.name)]);
+    const month = String(toIsoDate(transaction.periodEnd)).slice(0, 7);
+    return round2([...names].reduce((sum, name) => {
+      const paid = context.deMinimisUsed[`${employee.employeeId}|${name}`];
+      return sum + (!paid ? 0 : basis === 'Monthly' ? number(paid.months?.[month]) : number(paid.year));
+    }, 0));
+  };
+  // Within this payroll the earnings take from the shared threshold in Earning Code order.
+  const deMinimisShare = new Map();
+  const usedInRun = new Map();
+  [...deMinimisItems].sort((a, b) => String(a.code || a.name).localeCompare(String(b.code || b.name))).forEach(item => {
+    const benefit = benefitOf(item);
+    const rule = deMinimisRules(deMinimisVersion).find(row => row.name === benefit || row.code === benefit);
+    const basis = rule?.frequency || 'Annual';
+    if (!usedInRun.has(benefit)) usedInRun.set(benefit, priorUsed(benefit, basis));
+    const usedToDate = usedInRun.get(benefit);
+    const split = splitDeMinimis(deMinimisVersion, benefit, item.amount, usedToDate);
+    usedInRun.set(benefit, round2(usedToDate + split.nonTaxable));
+    deMinimisShare.set(item, { benefit, basis, usedToDate, split });
+  });
   configuredForRun.forEach(item => {
     if (config.zeroVariableAllowance && item.source === 'Employee salary record' && item.classification === 'Taxable Allowance') return;
     if (item.classification !== 'De Minimis') { earnings.push(item); return; }
-    // A De Minimis benefit is non-taxable only up to its own annual ceiling; the
+    // A De Minimis benefit is non-taxable only up to its ceiling; the
     // excess is reclassified as taxable rather than dropped (RCL-001).
-    const usedToDate = round2(item.monthlyAmount * Math.max(0, monthIndex - 1));
-    const split = splitDeMinimis(deMinimisVersion, item.name, item.amount, usedToDate);
+    const configuredRow = configuredRowOf(item);
+    const { benefit, basis, usedToDate, split } = deMinimisShare.get(item);
     record({
       code: 'DMN-001', category: 'Benefits', amount: split.remaining ?? 0, evaluate: false,
       inputs: { de_minimis_ceiling: split.ceiling ?? 0, de_minimis_paid_ytd: usedToDate },
-      detail: `${item.name}: ₱${(split.ceiling ?? 0).toLocaleString()} annual ceiling less ₱${usedToDate.toLocaleString()} used to date`,
+      detail: `${item.name}${benefit !== item.name ? ` (${benefit})` : ''}: ₱${(split.ceiling ?? 0).toLocaleString()} ${basis.toLowerCase()} threshold less ₱${usedToDate.toLocaleString()} used ${basis === 'Monthly' ? 'this month' : basis === 'Per Payroll' ? 'in this payroll' : 'to date'}`,
       source: 'De Minimis statutory table',
     });
-    earnings.push({ ...item, amount: split.nonTaxable, ceiling: split.ceiling, usedToDate });
+    earnings.push({ ...item, deMinimisBenefit: benefit, amount: split.nonTaxable, ceiling: split.ceiling, usedToDate });
     if (split.taxable > 0) {
       record({ code: 'RCL-001', category: 'Tax', amount: split.taxable, evaluate: false, inputs: { de_minimis_paid_ytd: usedToDate, non_taxable_earnings: item.amount, de_minimis_ceiling: split.ceiling ?? 0 }, detail: `${item.name} above ceiling reclassified as taxable`, source: 'De Minimis statutory table' });
       // The earning chosen as Adjustment after Threshold carries the excess; with none chosen it is "<benefit> (above ceiling)".
-      const adjustedTo = (context.serviceConfig?.earnings || []).find(row => (row.code === item.code || row.name === item.name))?.deMinimisAdjustment;
+      const adjustedTo = configuredRow?.deMinimisAdjustment;
       earnings.push({ code: `${item.code}-X`, name: adjustedTo || `${item.name} (above ceiling)`, classification: 'Taxable Allowance', amount: split.taxable, source: adjustedTo ? `Adjustment after De Minimis threshold of ${item.name}` : 'Reclassified from De Minimis' });
       exceptions.push({ severity: 'Info', message: `${item.name} exceeded its De Minimis ceiling; ₱${split.taxable.toLocaleString()} was reclassified as taxable.` });
     }
@@ -1225,6 +1483,9 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     const registerBonuses = ((context.registers?.bonuses) || [])
       .filter(row => String(row.employee || '').startsWith(employee.code) && selected.includes(row.name));
 
+    // The Bonus Configuration of a bonus type: the one named like it, else the first active one of that Bonus Type.
+    const bonusSetups = (context.serviceConfig?.bonuses || []).filter(row => (row.status || 'Active') === 'Active');
+    const bonusSetupOf = type => bonusSetups.find(row => row.name === type) || bonusSetups.find(row => row.type === type) || null;
     selected.forEach(type => {
       let amount = 0;
       // A Bonus Configuration that binds its own formula owns the amount: it is
@@ -1254,14 +1515,22 @@ export function computeEmployeeLine({ employee, transaction, context }) {
         amount = kept ? kept.amount : 0;
       }
       if (amount <= 0) return;
-      const nonTaxable = roundTo(Math.min(amount, available), rounding.bonuses);
+      // Bonus Configuration decides how much of the remaining threshold this bonus may use: none for a Taxable
+      // bonus; for a Non-taxable one, its Threshold Splitting — a percentage of what remains, or a peso amount
+      // that never exceeds it (blank: all of what remains). The excess is paid as its Adjustment after Threshold.
+      const setup = bonusSetupOf(type);
+      const allowance = bonusAllowance(setup, available);
+      const nonTaxable = roundTo(Math.min(amount, allowance.limit), rounding.bonuses);
       const taxable = roundTo(amount - nonTaxable, rounding.bonuses);
       available = round2(available - nonTaxable);
+      if (allowance.detail) record({ code: 'BON-004', label: `${type} threshold split`, category: 'Bonus', amount: round2(allowance.limit), evaluate: false, inputs: { bonus_tax_ceiling: round2(available + nonTaxable) }, detail: allowance.detail, source: 'Bonus Configuration › Threshold Splitting' });
+      const taxableAs = taxable > 0 && setup?.adjustmentAfterThreshold ? setup.adjustmentAfterThreshold : '';
       if (taxable > 0) {
-        record({ code: 'BON-003', category: 'Bonus', amount: taxable, evaluate: false, inputs: { other_bonus: amount, bonus_tax_ceiling: nonTaxable }, detail: `${type} above the remaining ceiling is taxable`, source: 'Bonus Threshold reference table' });
-        exceptions.push({ severity: 'Info', message: `${type} exceeded the remaining ₱${bonusCeiling.toLocaleString()} ceiling; ₱${taxable.toLocaleString()} is taxable.` });
+        const why = allowance.taxableBonus ? `${type} is a Taxable bonus` : allowance.detail && allowance.limit < round2(available + nonTaxable) ? `${type} above its share of the threshold is taxable` : `${type} above the remaining ceiling is taxable`;
+        record({ code: 'BON-003', category: 'Bonus', amount: taxable, evaluate: false, inputs: { other_bonus: amount, bonus_tax_ceiling: nonTaxable }, detail: `${why}${taxableAs ? `; paid as ${taxableAs}` : ''}`, source: allowance.detail ? 'Bonus Configuration' : 'Bonus Threshold reference table' });
+        if (!allowance.taxableBonus) exceptions.push({ severity: 'Info', message: `${type} exceeded ${allowance.detail && allowance.limit < round2(available + nonTaxable) ? 'its share of the' : 'the remaining'} ₱${bonusCeiling.toLocaleString()} ceiling; ₱${taxable.toLocaleString()} is taxable${taxableAs ? ` and paid as ${taxableAs}` : ''}.` });
       }
-      bonuses.push({ name: type, amount, nonTaxable, taxable, ceilingBefore: round2(available + nonTaxable), boundCode: boundBonus?.code || '', boundVersion: boundBonus?.version || '', boundProblem: boundBonus && !boundBonus.resolved ? boundBonus.problem : '', source: config.thirteenthMonth.basis === 'Custom / uploaded value' ? 'Uploaded on the transaction' : 'Bonus Management' });
+      bonuses.push({ name: type, amount, nonTaxable, taxable, ...(taxableAs ? { taxableAs } : {}), ceilingBefore: round2(available + nonTaxable), boundCode: boundBonus?.code || '', boundVersion: boundBonus?.version || '', boundProblem: boundBonus && !boundBonus.resolved ? boundBonus.problem : '', source: config.thirteenthMonth.basis === 'Custom / uploaded value' ? 'Uploaded on the transaction' : 'Bonus Management' });
     });
   }
 
@@ -1385,7 +1654,12 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   const statutoryEmployer = round2(statutoryLine.sssEmployer + statutoryLine.philhealthEmployer + statutoryLine.hdmfEmployer);
 
   /* 9 — taxable income and withholding tax -------------------------------- */
-  const taxableGross = round2(basicPay + taxableEarnings + taxableBonus);
+  // Absences, tardiness, undertime and leave without pay are unearned basic pay, so they come off the taxable
+  // compensation before tax (agreed 9 Jul 2026), while still being collected as their own deduction lines.
+  // The amounts after any change made on this transaction, used both here and when they are collected.
+  const attendanceForRun = adjustForRun(attendanceItems, 'Deduction', 'due');
+  const attendanceDeduction = round2(sum(attendanceForRun, item => number(item.due)));
+  const taxableGross = round2(Math.max(0, basicPay - attendanceDeduction) + taxableEarnings + taxableBonus);
   let taxableIncome = 0;
   let withholdingTax = 0;
   let taxBasis = 'Not computed';
@@ -1404,7 +1678,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     taxableIncome = record({
       code: 'TAX-001', category: 'Tax',
       inputs: { gross_pay: round2(taxableGross + nonTaxableEarnings + nonTaxableBonus), non_taxable_earnings: round2(nonTaxableEarnings + nonTaxableBonus), statutory_deductions: statutoryEmployee },
-      detail: 'Taxable gross less non-taxable earnings and the employee statutory share',
+      detail: attendanceDeduction ? `Taxable gross (after ₱${attendanceDeduction.toLocaleString()} absences, tardiness and undertime) less non-taxable earnings and the employee statutory share` : 'Taxable gross less non-taxable earnings and the employee statutory share',
     });
     if (pay.taxType === 'Direct') {
       // A flat percentage the employee's own record names, on the period's taxable income.
@@ -1631,7 +1905,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   const collectible = [
     ...adjustForRun(collections.filter(item => item.authorised !== false && item.due > 0 && item.group === 'Loan'), 'Loan', 'due'),
     ...adjustForRun(collections.filter(item => item.authorised !== false && item.due > 0 && item.group !== 'Loan'), 'Deduction', 'due'),
-    ...adjustForRun(attendanceItems, 'Deduction', 'due'),
+    ...attendanceForRun,
   ].filter(item => number(item.due) > 0).sort((left, right) => left.rank - right.rank);
   payItemAdjustments.forEach(change => exceptions.push({
     severity: 'Info',
@@ -1781,7 +2055,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     taxableEarnings, nonTaxableEarnings, taxableBonus, nonTaxableBonus,
     grossPay,
     statutory: { ...statutoryLine, employeeTotal: statutoryEmployee, employerTotal: statutoryEmployer, basis: statutoryBasis, collectedShare: collectStatutory },
-    taxableIncome, withholdingTax, taxForecast, taxBasis, taxAtc, taxRate, reclassifiedNonTaxable,
+    attendanceDeduction, taxableIncome, withholdingTax, taxForecast, taxBasis, taxAtc, taxRate, reclassifiedNonTaxable,
     leaveConversions: conversionPaid,
     taxTable: taxTableUsed ? { code: taxTableUsed.code, name: taxTableUsed.name, effectiveDate: taxTableUsed.effectiveDate } : null,
     // Every statutory and tax table version this line read, for the ledger.
@@ -1922,17 +2196,85 @@ export function computationSnapshotFor(lines = [], context = {}) {
  * Debits and credits are derived from the lines, so a recalculated run
  * restates the journal instead of leaving a stale one behind it.
  */
-export function journalFor(result, payCodes = []) {
+/** The part of a payroll line a GL Breakdown splits the journal by ('' for Total as a whole). */
+export function glBreakdownKey(line = {}, breakdown = '') {
+  const value = field => String(line[field] || '').trim() || 'Not set';
+  switch (breakdown) {
+    case 'Per Employee': return `${line.employeeCode || ''} ${line.name || ''}`.trim() || 'Not set';
+    case 'Per Department': return value('department');
+    case 'Per Cost Center': return value('costCenter');
+    case 'Per Site': case 'Per Location': return String(line.site || line.location || '').trim() || 'Not set';
+    case 'Per Job Title': return value('position');
+    case 'Per Job Level': return value('jobLevel');
+    case 'Per Section': return String(line.section || line.division || '').trim() || 'Not set';
+    default: return '';
+  }
+}
+
+/**
+ * The payroll journal. Each earning, bonus, deduction and loan posts to the GL Name › Sub-GL Name its
+ * configuration (Services Information › Payroll) names, split by its GL Breakdown; anything with no GL set,
+ * and basic pay, stays on the pay codes' accounts. The parts add up to the same totals, so it stays balanced.
+ */
+export function journalFor(result, payCodes = [], serviceConfig = {}) {
   const glOf = (code, side) => payCodes.find(row => row.code === code)?.[side] || (side === 'debitGl' ? '5100-100' : '2100-100');
   const totals = result.totals;
+  const setupIn = (moduleKey, item) => (serviceConfig?.[moduleKey] || []).find(row => (item.code && row.code === item.code) || row.name === item.name)
+    || (moduleKey === 'bonuses' ? (serviceConfig?.bonuses || []).find(row => row.type === item.name) : null);
+  const buckets = new Map();
+  const add = (side, account, description, amount) => {
+    const value = round2(amount);
+    if (!value) return;
+    const key = `${side}|${account}|${description}`;
+    const bucket = buckets.get(key) || { side, account, description, amount: 0 };
+    bucket.amount = round2(bucket.amount + value);
+    buckets.set(key, bucket);
+  };
+  const salaries = glOf('PAY-BASIC', 'debitGl');
+  const post = (side, setup, itemName, line, amount, fallbackAccount, fallbackDescription) => {
+    if (!setup?.glName) { add(side, fallbackAccount, fallbackDescription, amount); return; }
+    const account = setup.subGlName ? `${setup.glName} › ${setup.subGlName}` : setup.glName;
+    const split = glBreakdownKey(line, setup.glBreakdown);
+    add(side, account, split ? `${itemName} · ${split}` : itemName, amount);
+  };
+  (result.lines || []).filter(line => line.status === 'Computed').forEach(line => {
+    let mapped = 0;
+    (line.earnings || []).forEach(item => {
+      const setup = setupIn('earnings', item);
+      if (!setup?.glName || !number(item.amount)) return;
+      post('debit', setup, item.name, line, item.amount);
+      mapped += number(item.amount);
+    });
+    (line.bonuses || []).forEach(item => {
+      const setup = setupIn('bonuses', item);
+      if (!setup?.glName || !number(item.amount)) return;
+      post('debit', setup, item.name, line, item.amount);
+      mapped += number(item.amount);
+    });
+    // Basic pay and every earning or bonus with no GL of its own stay on salaries and wages.
+    add('debit', salaries, 'Salaries and wages', number(line.grossPay) - mapped);
+    let collected = 0;
+    [['deductions', line.deductions], ['loans', line.loans]].forEach(([moduleKey, items]) => (items || []).forEach(item => {
+      const setup = setupIn(moduleKey, item);
+      if (!setup?.glName || !number(item.deducted)) return;
+      post('credit', setup, item.name, line, item.deducted);
+      collected += number(item.deducted);
+    }));
+    add('credit', '2130-100', 'Loan and deduction collections payable', sum(line.deductions || [], item => item.deducted) + sum(line.loans || [], item => item.deducted) - collected);
+  });
+  // The pay codes' own accounts first, then the configured GL accounts in account and description order.
+  const order = bucket => [bucket.account === salaries || bucket.account === '2130-100' ? 0 : 1, bucket.account, bucket.description];
+  const mappedEntries = [...buckets.values()].sort((a, b) => { const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1].localeCompare(y[1]) || x[2].localeCompare(y[2]); }).map(bucket => ({ account: bucket.account, description: bucket.description, debit: bucket.side === 'debit' ? bucket.amount : 0, credit: bucket.side === 'credit' ? bucket.amount : 0 }));
+  const debits = mappedEntries.filter(entry => entry.debit);
+  const credits = mappedEntries.filter(entry => entry.credit);
   const entries = [
-    { account: glOf('PAY-BASIC', 'debitGl'), description: 'Salaries and wages', debit: totals.grossPay, credit: 0 },
+    ...(debits.length ? debits : [{ account: salaries, description: 'Salaries and wages', debit: totals.grossPay, credit: 0 }]),
     { account: '5300-100', description: 'Employer statutory contributions', debit: totals.statutoryEmployer, credit: 0 },
     { account: '2110-100', description: 'Withholding tax payable', debit: 0, credit: round2(totals.withholdingTax + (totals.taxForecast || 0)) },
     { account: '2120-100', description: 'Statutory contributions payable (EE + ER)', debit: 0, credit: round2(totals.statutoryEmployee + totals.statutoryEmployer) },
-    { account: '2130-100', description: 'Loan and deduction collections payable', debit: 0, credit: round2(totals.deductions + totals.loans) },
+    ...(credits.length || (result.lines || []).length ? credits : [{ account: '2130-100', description: 'Loan and deduction collections payable', debit: 0, credit: round2(totals.deductions + totals.loans) }]),
     { account: glOf('PAY-BASIC', 'creditGl'), description: 'Net pay payable', debit: 0, credit: totals.netPay },
-  ].filter(entry => entry.debit > 0 || entry.credit > 0);
+  ].filter(entry => entry.debit > 0 || entry.credit > 0 || entry.debit < 0 || entry.credit < 0);
   const debit = round2(sum(entries, entry => entry.debit));
   const credit = round2(sum(entries, entry => entry.credit));
   return { entries, debit, credit, balanced: Math.abs(debit - credit) < 0.01 };
