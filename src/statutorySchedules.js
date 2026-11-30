@@ -95,7 +95,8 @@ export const agencyDefinitions = {
   },
   deMinimis: {
     name: 'De Minimis Benefits', short: 'De Minimis', prefix: 'DMN',
-    fields: [['benefitCode', 'Benefit Code', 'text'], ['benefitName', 'Benefit Name', 'text'], ['ceiling', 'Non-Taxable Ceiling'], ['frequency', 'Ceiling Frequency', 'select', ['Per Payroll', 'Monthly', 'Annual']], ['excessTreatment', 'Excess Treatment', 'select', ['Reclassify as Taxable', 'Stop Payment', 'Allow with Warning']]],
+    // Benefit Name is picked from Reference Table > De Minimis Benefits (the threshold screen supplies the list).
+    fields: [['benefitCode', 'Benefit Code', 'text'], ['benefitName', 'Benefit Name', 'select', []], ['ceiling', 'Non-Taxable Ceiling'], ['frequency', 'Ceiling Frequency', 'select', ['Per Payroll', 'Monthly', 'Annual']], ['excessTreatment', 'Excess Treatment', 'select', ['Reclassify as Taxable', 'Stop Payment', 'Allow with Warning']]],
     columns: [['benefitCode', 'Benefit Code'], ['benefitName', 'Benefit Name'], ['ceiling', 'Ceiling'], ['frequency', 'Frequency'], ['excessTreatment', 'Excess Treatment']],
   },
 };
@@ -178,7 +179,7 @@ const ANNUAL_BRACKETS = [
 ];
 
 /** Periods per year for each payroll frequency the compensation table carries. */
-export const TAX_PERIODS_PER_YEAR = Object.freeze({ Daily: 313, Weekly: 52, 'Bi-weekly': 26, 'Semi-monthly': 24, Monthly: 12, Annual: 1 });
+export const TAX_PERIODS_PER_YEAR = Object.freeze({ Daily: 313, Weekly: 52, 'Bi-weekly': 26, 'Four-weekly': 13, 'Semi-monthly': 24, Monthly: 12, Annual: 1 });
 /** Payment modes compare without case or hyphens, and Annual is Yearly, so a 'Semi-monthly' payroll finds the 'Semi-Monthly' rows. */
 const modeKey = value => { const key = String(value || '').toLowerCase().replace(/[^a-z]/g, ''); return key === 'annual' ? 'yearly' : key; };
 const COMPENSATION_SEED_MODES = { Daily: 'Daily', Weekly: 'Weekly', 'Bi-weekly': 'Bi-Weekly', 'Semi-monthly': 'Semi-Monthly', Monthly: 'Monthly' };
@@ -365,7 +366,16 @@ export function rateContribution(version, monthlyCompensation) {
 
 /** Graduated withholding brackets for a payroll frequency, low to high. */
 export function bracketsForFrequency(version, frequency = 'Monthly') {
-  const rows = (version?.rows || []).filter(row => !row.frequency || modeKey(row.frequency) === modeKey(frequency));
+  let rows = (version?.rows || []).filter(row => !row.frequency || modeKey(row.frequency) === modeKey(frequency));
+  // The BIR table has no column for some payment modes (Four-weekly). Those use the Monthly brackets scaled
+  // to the period (× 12 ÷ periods a year), the same way the published columns are derived from the annual table.
+  const periods = TAX_PERIODS_PER_YEAR[Object.keys(TAX_PERIODS_PER_YEAR).find(key => modeKey(key) === modeKey(frequency))];
+  if (!rows.length && periods && periods !== 1 && periods !== 12) {
+    const scale = 12 / periods;
+    const scaled = value => (value === null || value === undefined || value === '' ? value : round2(number(value) * scale));
+    rows = (version?.rows || []).filter(row => modeKey(row.frequency) === 'monthly')
+      .map(row => ({ ...row, minimum: scaled(row.minimum), maximum: scaled(row.maximum), fixedTax: scaled(row.fixedTax), frequency }));
+  }
   return rows
     .map(row => ({ minimum: number(row.minimum), maximum: row.maximum === null || row.maximum === undefined || row.maximum === '' ? Infinity : number(row.maximum), fixedTax: number(row.fixedTax), excessRate: number(row.excessRate) }))
     .sort((a, b) => a.minimum - b.minimum);

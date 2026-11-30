@@ -54,6 +54,22 @@ import { readApprovalHierarchy, readCalendars } from './CanonicalWorkspaces';
 import { ROLE_LABEL, flowFor, joinLabels, signaturesAt, stageOf, waitingLabels } from './payrollApprovalFlow.js';
 import { readActiveCompany, readActiveCompanyId, appendAuditEvent } from './companyRepository';
 import { currentRoster } from './employeeRoster.js';
+import { applyPostingHolds, masterfileRowsFromHrm, readEmployeePayrollStore, releasePostingHolds } from './employeePayrollBridge.js';
+
+/** The foreign currencies the pay items of these employees are paid in (Masterfile › Payroll Items), PHP left out. */
+const PAY_ITEM_SECTIONS_WITH_CURRENCY = ['basicPay', 'earnings', 'bonuses', 'deductions', 'loans'];
+const currencyCodeOf = value => { const text = String(value || '').trim(); const inBrackets = text.match(/\(([A-Z]{3})\)\s*$/); return inBrackets ? inBrackets[1] : /^[A-Z]{3}$/.test(text) ? text : ''; };
+function payItemCurrencies(employees = []) {
+  const store = readEmployeePayrollStore();
+  const codes = new Set();
+  employees.forEach(employee => {
+    const entry = store[employee.code] || store[employee.employeeCode] || store[employee.employeeId] || {};
+    PAY_ITEM_SECTIONS_WITH_CURRENCY.forEach(section => (entry[section] || []).forEach(row => {
+      [row.currency, ...(Array.isArray(row.currencies) ? row.currencies : [])].map(currencyCodeOf).filter(code => code && code !== 'PHP').forEach(code => codes.add(code));
+    }));
+  });
+  return [...codes].sort();
+}
 import { readHierarchy, readPolicies } from './PolicyComputations';
 import { readComputationLibrary, readReferences, resolveReferenceVersion } from './computationGovernance.js';
 import { BINDABLE_MODULES } from './computationBindings.js';
@@ -417,7 +433,7 @@ function RegisterScreen({ runs, onOpen, onCreate, onAction, onNotify, canCreate,
         { key: 'month', label: 'Month', options: MONTHS },
         { key: 'payrollType', label: 'Transaction Type', options: ['Regular', 'Special'] },
         { key: 'transactionMode', label: 'Transaction Mode', options: ['Single', 'Multiple'] },
-        { key: 'paymentMode', label: 'Payment Mode', options: ['Daily', 'Weekly', 'Bi-weekly', 'Semi-monthly', 'Monthly'] },
+        { key: 'paymentMode', label: 'Payment Mode', options: ['Daily', 'Weekly', 'Bi-weekly', 'Four-weekly', 'Semi-monthly', 'Monthly'] },
         { key: 'payoutDate', label: 'Payout Date', type: 'date' },
       ]}
       value={table.filters}
@@ -512,6 +528,19 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
   const batchModes = useMemo(() => [...new Set([draft.paymentMode, ...(draft.transactionMode === 'Multiple' ? (draft.additional || []).map(row => row.paymentMode) : [])])], [draft.paymentMode, draft.transactionMode, draft.additional]);
   const eligible = useMemo(() => currentRoster().filter(employee => batchModes.includes(employee.payroll.paymentMode)), [batchModes]);
   const included = eligible.filter(employee => !draft.population.excluded.includes(employee.employeeId));
+  // The currencies this run needs are the ones the included employees' pay items are paid in.
+  const neededCurrencies = useMemo(() => payItemCurrencies(included), [included.map(employee => employee.employeeId).join('|')]); // eslint-disable-line react-hooks/exhaustive-deps
+  const missingCurrencies = neededCurrencies.filter(code => !withBase(draft.currencies).some(item => item.code === code));
+  useEffect(() => {
+    if (step !== 2 || !missingCurrencies.length) return;
+    setDraft(previous => {
+      const have = withBase(previous.currencies);
+      const room = Math.max(0, MAX_RUN_CURRENCIES - have.length);
+      const added = missingCurrencies.filter(code => !have.some(item => item.code === code)).slice(0, room)
+        .map(code => ({ code, symbol: currencySymbol(code), decimals: currencyDecimals(code), rate: '' }));
+      return added.length ? { ...previous, currencies: [...(previous.currencies || []), ...added] } : previous;
+    });
+  }, [step, missingCurrencies.join('|')]); // eslint-disable-line react-hooks/exhaustive-deps
   const excluded = eligible.filter(employee => draft.population.excluded.includes(employee.employeeId));
 
   const validate = () => {
@@ -523,7 +552,6 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
       if (draft.timekeepingEnd < draft.timekeepingStart) return 'The timekeeping cut-off end cannot fall before its start.';
       if (!draft.payoutDate) return 'A payout date is required; it selects the statutory version the run computes on.';
       if (draft.lockDate && draft.lockDate < draft.payoutDate) return 'The transaction lock date cannot fall before its payout date.';
-      { const currencyProblem = runCurrencyProblem(withBase(draft.currencies)); if (currencyProblem) return currencyProblem; }
       { const problem = batchProblems(draft)[0]; if (problem) return problem; }
       if (anyBackdated && !(draft.backdatedReason || '').trim()) return `${multiple ? `Transaction ${backdatedIndex + 1}` : 'This run'} is backdated — it falls before ${backdatedNote.transactionNumber}, which is already posted. Give the reason for backdating.`;
       if (policyConflicts.length) return `${policyConflicts[0][0].policyCode} has overlapping active versions. Remove one policy or correct its effective period before continuing.`;
@@ -542,6 +570,7 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
       { const pool = draft.config.reclassification.poolLimit; if (draft.config.reclassification.enabled && pool !== '' && pool != null && !(Number(pool) >= 0)) return 'The reclassification pool must be zero or more, or left blank for no limit.'; }
     }
     if (step === 2 && !included.length) return 'At least one employee must be included in the transaction.';
+    if (step === 2) { const currencyProblem = runCurrencyProblem(withBase(draft.currencies)); if (currencyProblem) return currencyProblem; }
     return '';
   };
 
@@ -610,8 +639,8 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
             </select>
           </FieldRow>
           <FieldRow label="Payment mode" required hint="Only employees set up on this payment mode appear in the transaction">
-            <select value={draft.paymentMode} onChange={event => set('paymentMode', event.target.value)}>
-              {['Daily', 'Weekly', 'Bi-weekly', 'Semi-monthly', 'Monthly'].map(value => <option key={value}>{value}</option>)}
+            <select value={draft.paymentMode} onChange={event => { const mode = event.target.value; setDraft(previous => ({ ...previous, paymentMode: mode, ...(mode === 'Four-weekly' ? { frequency: 'Every Payroll' } : {}) })); }}>
+              {['Daily', 'Weekly', 'Bi-weekly', 'Four-weekly', 'Semi-monthly', 'Monthly'].map(value => <option key={value}>{value}</option>)}
             </select>
           </FieldRow>
           <FieldRow label="Year" required><input type="number" value={draft.year} onChange={event => set('year', Number(event.target.value))} /></FieldRow>
@@ -642,7 +671,7 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
             <div className="payroll-field-grid">
               <FieldRow label="Payment mode" required>
                 <select value={row.paymentMode} onChange={event => setRow(index, { paymentMode: event.target.value })}>
-                  {['Daily', 'Weekly', 'Bi-weekly', 'Semi-monthly', 'Monthly'].map(value => <option key={value}>{value}</option>)}
+                  {['Daily', 'Weekly', 'Bi-weekly', 'Four-weekly', 'Semi-monthly', 'Monthly'].map(value => <option key={value}>{value}</option>)}
                 </select>
               </FieldRow>
               <FieldRow label="Payroll calendar" hint="From Calendar Settings ▸ Payout calendars">
@@ -666,11 +695,7 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
           <strong>Tables for payout date {formatUsDate(draft.payoutDate)}</strong>
           <span>{tablesFor(draft.periodEnd || draft.payoutDate).map(table => `${table.label}: ${table.code} (effective ${formatUsDate(table.effectiveDate)})`).join(' · ')}</span>
         </div>}
-        <fieldset className="payroll-fieldset">
-          <legend>Currencies in this run</legend>
-          <p className="payroll-note">PHP is always included. Add up to {MAX_RUN_CURRENCIES - 1} more currencies and type the rate used for this transaction. Pay in another currency is entered per employee on the transaction (Edit payroll) — hours and amount — and is converted at this rate. Statutory contributions and tax are still computed in PHP.</p>
-          <CurrencyListEditor currencies={withBase(draft.currencies)} onChange={value => set('currencies', value)} />
-        </fieldset>
+        {/* Currencies in this run moved to Step 3 (Employees): they follow the pay items of the employees included. */}
         {backdatedNote && <div className="payroll-backdate-note">
           <div>
             <strong><span className="status-pill backdated">Backdated</span> This run falls before the latest posted payroll</strong>
@@ -918,6 +943,12 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
             />
           </div>
         </div>
+        <fieldset className="payroll-fieldset">
+          <legend>Currencies in this run</legend>
+          <p className="payroll-note">PHP is always included. The other currencies come from the pay items of the employees included above{neededCurrencies.length ? ` (${neededCurrencies.join(', ')})` : ' — none of them is paid in another currency'}; type the rate used for this transaction. Up to {MAX_RUN_CURRENCIES - 1} currencies besides PHP.</p>
+          <CurrencyListEditor currencies={withBase(draft.currencies)} onChange={value => set('currencies', value)} />
+          {missingCurrencies.length > 0 && <div className="wizard-error">Pay items of the included employees are paid in {missingCurrencies.join(', ')}, which this run does not have yet.</div>}
+        </fieldset>
         <p className="payroll-note">Eligibility is still checked per employee when the run computes: a separated employee needs Compute Final Pay, an on-hold employee needs the switch above, and a record tagged as a dummy is never paid.</p>
       </>}
 
@@ -1806,9 +1837,9 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
       <section className="hrm-section">
         <h3 className="hrm-section-title">Journal entry</h3>
         {(() => {
-          const journal = journalFor(result, context.registers?.payCodes || []);
+          const journal = journalFor(result, context.registers?.payCodes || [], context.serviceConfig || {});
           return <>
-            <p className="page-description">Generated from the pay codes' GL mapping. Debits {peso(journal.debit)} · credits {peso(journal.credit)} — <strong>{journal.balanced ? 'balanced' : 'out of balance'}</strong>.</p>
+            <p className="page-description">Generated from each pay item's GL Breakdown, GL Name and Sub-GL Name (Services Information › Payroll), and the pay codes' accounts for the rest. Debits {peso(journal.debit)} · credits {peso(journal.credit)} — <strong>{journal.balanced ? 'balanced' : 'out of balance'}</strong>.</p>
             <MiniTable
               columns={[
                 { key: 'account', label: 'GL account' },
@@ -1998,8 +2029,11 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
   // The Services Information configurations that bind one of those formulas —
   // an earning type, an allowance, a deduction, a bonus or a loan that says
   // which computation produces its amount and where each variable comes from.
-  const serviceConfig = useMemo(() => Object.fromEntries(BINDABLE_MODULE_KEYS
-    .map(key => [key, readServiceConfiguration(key, companyId)])), [companyId]);
+  const serviceConfig = useMemo(() => ({
+    ...Object.fromEntries(BINDABLE_MODULE_KEYS.map(key => [key, readServiceConfiguration(key, companyId)])),
+    // Time & Attendance › schedule, grace, break and rounding that attendance is measured against.
+    timeAttendance: readServiceConfiguration('timeAttendance', companyId),
+  }), [companyId]);
   // Bindings resolve reference rows at the version effective on the payout
   // date, so the sources travel with their whole version history.
   const references = useMemo(() => readReferences(companyId).filter(item => item.enabled !== false), [companyId]);
@@ -2044,6 +2078,25 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
     }
     commit(outcome.run);
     if (actionKey === 'recalculate') publishTakeHomeWarnings(outcome.run);
+    // Posting sets the automatic Hold Dates (a used-up De Minimis threshold, a final pay); re-opening a posted payroll takes them back.
+    let holdNote = '';
+    if (actionKey === 'post') {
+      const hrmNow = readHrmData(companyId); const roster = currentRoster();
+      const defaultsFor = (code, key) => {
+        const person = roster.find(item => item.code === code);
+        const salary = person && (hrmNow.salaryInformation || []).find(row => row.employeeId === person.employeeId);
+        return salary ? (masterfileRowsFromHrm(salary, (hrmNow.loanInquiries || []).filter(row => row.employeeId === person.employeeId), person.payroll)[key] || []) : [];
+      };
+      const held = applyPostingHolds(outcome.run, { roster, defaultsFor });
+      if (held.length) {
+        holdNote = ` Hold Date ${held[0].holdDate} set on ${held.length} pay item${held.length === 1 ? '' : 's'} (${[...new Set(held.map(item => item.reason))].join('; ')}).`;
+        commit(withAudit(outcome.run, { action: 'Automatic Hold Dates set', actor, detail: held.map(item => `${item.employeeCode} ${item.item}: ${item.reason}`).join('; ') }));
+      }
+    }
+    if (actionKey === 'reopen' && ['Posted', 'Locked'].includes(run.status)) {
+      const released = releasePostingHolds(run);
+      if (released.length) holdNote = ` The ${released.length} automatic Hold Date${released.length === 1 ? '' : 's'} its posting set ${released.length === 1 ? 'was' : 'were'} removed.`;
+    }
     if (actionKey === 'post') {
       // Converted leave leaves the HRM balance when the payroll that paid it is posted.
       const { balances, deducted } = leaveBalancesAfterConversion(readHrmData(companyId).leaveBalances || [], outcome.run);
@@ -2052,7 +2105,7 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
         commit(withAudit(outcome.run, { action: 'Leave credits converted', actor, detail: `${deducted.length} ${deducted.length === 1 ? 'balance' : 'balances'} reduced in HRM: ${deducted.map(item => `${currentRoster().find(employee => employee.employeeId === item.employeeId)?.name || item.employeeId} ${item.leaveType} ${item.days} days`).join('; ')}` }));
       }
     }
-    toast(outcome.message);
+    toast(`${outcome.message}${holdNote}`);
     const notice = outcome.notice;
     if (notice && notice.kind !== 'returned') {
       publishNotificationEvent?.({ eventKey: 'PayrollApprovalRequested', companyId, correlationId: `${run.id}:level-${notice.level}`, summary: `${run.transactionNumber} is waiting for ${notice.final || notice.level === notice.total ? 'final approval' : `level ${notice.level} of ${notice.total}`}${notice.labels?.length ? ` from ${joinLabels(notice.labels)}` : ''}.`, actor });

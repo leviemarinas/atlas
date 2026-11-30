@@ -37,7 +37,9 @@ import {
 } from './hrmApplications.js';
 import { REQUEST_STATUSES, REQUEST_TYPES } from './requestWorkflow.js';
 import { cancelRequest, submitRequest, updateRequestDetails } from './requestService.js';
-import { findEmployee, leaveBalancesFor, shiftById, SHIFT_CATALOG } from './hrmData.js';
+import { findEmployee, LEAVE_TYPES, leaveBalancesFor, shiftById, SHIFT_CATALOG } from './hrmData.js';
+import { readScoped } from './atlasCore/AtlasTable.jsx';
+import { referenceValues } from './ReferenceTables.jsx';
 import { syncRequestIntoRegisters } from './hrmPosting.js';
 import { downloadFile } from './fileDownload.js';
 import { readPolicies } from './PolicyComputations.jsx';
@@ -158,7 +160,11 @@ function deriveValue(key, values, context) {
 
 /** Values a list column reads from the request itself rather than the filed details. */
 export function requestColumnValue(request, column) {
-  if (!column.fromRequest) return request.requestDetails?.[column.key];
+  if (!column.fromRequest) {
+    const value = request.requestDetails?.[column.key];
+    if (column.format === 'authority') return value === true ? 'Signed' : 'Not signed';
+    return Array.isArray(value) && value.every(item => typeof item === 'string') ? value.join(', ') : value;
+  }
   if (column.key === 'filedBy') return request.filedBy?.displayName || request.requester?.displayName || '';
   if (column.key === 'actionedBy') {
     // Filing is not acting on it: only an approval, rejection or cancellation counts.
@@ -218,7 +224,7 @@ function validateForm(definition, values, context) {
       if (field.required && value !== true) errors[field.key] = 'Tick this box to continue.';
       return;
     }
-    if (field.required && !String(value ?? '').trim()) errors[field.key] = `${field.label} is required.`;
+    if (field.required && (Array.isArray(value) ? !value.length : !String(value ?? '').trim())) errors[field.key] = `${field.label} is required.`;
     if (field.validate === 'approvedOvertimeDate' && value && !context.approvedOvertime.some(row => row.date === value)) {
       errors[field.key] = 'There is no approved overtime for this date. Please select another.';
     }
@@ -344,6 +350,17 @@ function ApplicationForm({ definition, values, errors, onChange, context }) {
                     onRemove={index2 => onChange('attachments', (values.attachments || []).filter((_, position) => position !== index2))}
                   />
                 </Field>
+              : field.type === 'checks'
+                ? <fieldset className={`hrm-radio-group ${errors[field.key] ? 'has-error' : ''}`}>
+                    <legend>{field.label}{field.required && <em aria-hidden="true"> *</em>}</legend>
+                    <div>
+                      {optionsFor(field, context).map(option => { const picked = Array.isArray(values[field.key] ?? field.default) ? (values[field.key] ?? field.default) : []; return <label key={option} className="hrm-radio">
+                        <input type="checkbox" checked={picked.includes(option)} onChange={event => onChange(field.key, event.target.checked ? [...picked, option] : picked.filter(item => item !== option))} />
+                        <span>{option}</span>
+                      </label>; })}
+                    </div>
+                    {errors[field.key] && <small className="hrm-form-error">{errors[field.key]}</small>}
+                  </fieldset>
               : field.type === 'radio'
                 ? <fieldset className={`hrm-radio-group ${errors[field.key] ? 'has-error' : ''}`}>
                     <legend>{field.label}{field.required && <em aria-hidden="true"> *</em>}</legend>
@@ -434,7 +451,7 @@ export function ApplicationWorkspace({
   const ownRequests = useMemo(() => requests.filter(request => {
     if (request.requestType !== definition.requestType) return false;
     const filedUnder = request.requestDetails?.definitionKey;
-    if (filedUnder && filedUnder !== definition.key) return false;
+    if (filedUnder && filedUnder !== (definition.listsDefinition || definition.key)) return false;
     return definition.forSubordinate
       ? request.filedBy?.actorId === actor.actorId && request.employeeId !== user.employeeId
       : request.employeeId === user.employeeId;
@@ -478,6 +495,18 @@ export function ApplicationWorkspace({
       openCashAdvances: openCashAdvances.map(row => row.transactionNo),
       staggeredDeductions: staggeredPreview.deductions.map(row => `${row.id} · ${row.name}`),
       staggeredPaymentOptions: staggeredPaymentOptions.map(option => option.label),
+      // Leave types come from the company's Leave setup (Company Information > Services Information > Leave).
+      companyLeaveTypes: (() => { const types = (readScoped('atlas-core-si-leave-v1', [], companyId) || []).filter(row => row.type && (row.status || 'Active') === 'Active').map(row => row.type); return types.length ? [...new Set(types)] : LEAVE_TYPES; })(),
+      // Transfer Request: New Assignment is chosen from the Reference Table that matches the Transfer Type.
+      transferTargets: (() => { const type = formState?.values?.transferType || 'Department'; const values = referenceValues(type === 'Division' ? 'divisions' : type === 'Office Location' ? 'office-location' : 'departments'); return values.length ? values : ['Human Resources', 'Finance', 'IT Department', 'Operations']; })(),
+      // Time In/Out Correction picks the actual time from what was recorded on the date being corrected (Atlas).
+      recordedTimes: (() => {
+        const values = formState?.values || {};
+        const who = values.applyFor === 'Other Employee' ? values.subordinateId : employee?.employeeId;
+        const log = (data.timeLogs || []).find(row => row.employeeId === who && row.date === values.dateToCorrect);
+        const times = [log?.timeIn, log?.breakIn, log?.breakOut, log?.timeOut].filter(Boolean);
+        return times.length ? [...new Set(times)] : ['No log recorded'];
+      })(),
     },
   };
 
@@ -539,6 +568,15 @@ export function ApplicationWorkspace({
   }
 
   function changeField(key, value) {
+    const suggested = definition.fields.filter(field => field.suggestFrom);
+    if (suggested.length && formState) {
+      const next = { ...formState.values, [key]: value };
+      const edited = new Set(formState.values._edited || []);
+      if (suggested.some(field => field.key === key)) edited.add(key);
+      const fills = Object.fromEntries(suggested.filter(field => !edited.has(field.key)).map(field => [field.key, deriveValue(field.suggestFrom, next, context)]));
+      setFormState(current => ({ ...current, values: { ...current.values, [key]: value, ...fills, _edited: [...edited] }, errors: { ...current.errors, [key]: undefined } }));
+      return;
+    }
     setFormState(current => ({ ...current, values: { ...current.values, [key]: value, ...(key === 'staggerOption' ? { installments: installmentsForOption(value) } : {}) }, errors: { ...current.errors, [key]: undefined } }));
   }
 
@@ -559,7 +597,10 @@ export function ApplicationWorkspace({
     });
     // An assignment is filed against the chosen subordinate; every other
     // application is filed against the signed-in employee.
-    const subject = definition.forSubordinate
+    // Apply For ▸ Other Employee files for the employee chosen in Select Employee (Atlas). Only the forms that do not
+    // post to payroll offer it, so a cash advance or loan is still filed for the signed-in employee.
+    const filingForOther = definition.selectsEmployee && formState.values.applyFor === 'Other Employee';
+    const subject = definition.forSubordinate || filingForOther
       ? subordinates.find(row => row.employeeId === formState.values.subordinateId)
       : employee;
     details.employeeName = subject?.name || user.displayName;
@@ -589,9 +630,9 @@ export function ApplicationWorkspace({
           assignedApprover: assignedApproverFor(data, subject, user),
           // Filing for a report is an on-behalf submission and the service
           // requires the target metadata and a rationale to match.
-          ...(definition.forSubordinate ? {
+          ...(definition.forSubordinate || filingForOther ? {
             onBehalfOf: { employeeId: subject?.employeeId, employeeCode: subject?.employeeCode },
-            onBehalfReason: details.reason || 'Shift schedule assigned by the line manager.',
+            onBehalfReason: details.reason || (filingForOther ? `${definition.title} filed for ${subject?.name || 'a team member'}.` : 'Shift schedule assigned by the line manager.'),
           } : {}),
           idempotencyKey: `${definition.key}-${subject?.employeeId || user.employeeId}-${Date.now()}`,
         }, { actor, activeCompanyId: companyId });
@@ -667,7 +708,7 @@ export function ApplicationWorkspace({
         <FilterButton onClick={() => setDrawerOpen(true)} active={Object.values(table.filters).some(Boolean)} />
       </div>
       <div className="hrm-toolbar-right">
-        <PrimaryButton onClick={openApply} disabled={definition.key === 'staggered-payment' && !staggeredPreview.isEligible}>{definition.applyLabel}</PrimaryButton>
+        {!definition.viewOnly && <PrimaryButton onClick={openApply} disabled={definition.key === 'staggered-payment' && !staggeredPreview.isEligible}>{definition.applyLabel}</PrimaryButton>}
         <ExportMenu onExport={exportRows} disabled={filtered.length === 0} />
       </div>
     </div>

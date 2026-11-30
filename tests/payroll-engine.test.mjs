@@ -17,6 +17,7 @@ import { effectiveVersionIn, graduatedTax, seedStatutoryData, sssContribution } 
 import { seedComputations } from '../src/computationCatalog.js';
 import {
   OT_MULTIPLIERS,
+  PERIODS_PER_YEAR,
   applyTakeHomePolicy,
   attendanceFor,
   bankFileFor,
@@ -257,6 +258,42 @@ test('a De Minimis benefit above its annual ceiling is reclassified as taxable',
   assert.ok(line.exceptions.some(item => /De Minimis ceiling/.test(item.message)));
 });
 
+/* De Minimis: the threshold comes from the De Minimis Benefit, Used Threshold from what earlier payrolls paid, per the Threshold Basis. */
+const UNIFORM = 'Uniform and Clothing Allowance';
+const deMinimisPaid = (name, year, months = {}) => ({ [`EMP-1001|${name}`]: { year, months } });
+const nonTaxableOf = (line, name) => line.earnings.find(item => item.name === name && item.classification === 'De Minimis');
+const taxableExcessOf = line => line.earnings.find(item => item.classification === 'Taxable Allowance' && /De Minimis/.test(String(item.source || '')));
+
+test('De Minimis Used Threshold is what earlier payrolls of the year actually paid', () => {
+  const fresh = lineFor('EMP-1001', baseTransaction(), context({ deMinimisUsed: {} }));
+  const amount = nonTaxableOf(fresh, UNIFORM).amount;
+  assert.ok(amount > 0);
+  assert.equal(taxableExcessOf(fresh), undefined, 'nothing paid yet this year, so the ₱7,000 threshold is not used up');
+  const almost = lineFor('EMP-1001', baseTransaction(), context({ deMinimisUsed: deMinimisPaid(UNIFORM, 7000 - 100) }));
+  assert.equal(nonTaxableOf(almost, UNIFORM).amount, Math.min(amount, 100), 'only the ₱100 Remaining Threshold stays non-taxable');
+  if (amount > 100) assert.equal(taxableExcessOf(almost).amount, amount - 100);
+});
+
+test('De Minimis threshold is looked up by the De Minimis Benefit and the excess goes to the Adjustment after Threshold', () => {
+  const salaryInformation = hrm.salaryInformation.map(info => (info.employeeId !== 'EMP-1001' ? info : {
+    ...info, earnings: info.earnings.map(row => (row.earningName === UNIFORM ? { ...row, earningName: 'Clothing Allowance' } : row)),
+  }));
+  const serviceConfig = { earnings: [{ code: 'ERN-CLOTH', name: 'Clothing Allowance', classification: 'De Minimis', deMinimisBenefit: UNIFORM, deMinimisAdjustment: 'Transportation Allowance' }] };
+  const line = lineFor('EMP-1001', baseTransaction(), context({ salaryInformation, serviceConfig, deMinimisUsed: deMinimisPaid('Clothing Allowance', 7000) }));
+  assert.equal(nonTaxableOf(line, 'Clothing Allowance').amount, 0, 'the ₱7,000 threshold of Uniform and Clothing Allowance is used up');
+  const excess = line.earnings.find(item => item.name === 'Transportation Allowance');
+  assert.ok(excess && excess.amount > 0, 'the excess is paid as the Adjustment after Threshold earning');
+});
+
+test('a Monthly De Minimis Threshold Basis counts only what this month paid', () => {
+  const statutory = context().statutory;
+  const monthly = { ...statutory, deMinimis: { ...statutory.deMinimis, rows: statutory.deMinimis.rows.map(row => (row.benefitName === UNIFORM ? { ...row, frequency: 'Monthly' } : row)) } };
+  const newMonth = lineFor('EMP-1001', baseTransaction(), context({ statutory: monthly, deMinimisUsed: deMinimisPaid(UNIFORM, 50000, { '2025-11': 0 }) }));
+  assert.equal(taxableExcessOf(newMonth), undefined, 'a large yearly total does not matter for a Monthly basis');
+  const usedUp = lineFor('EMP-1001', baseTransaction(), context({ statutory: monthly, deMinimisUsed: deMinimisPaid(UNIFORM, 7000, { '2025-11': 7000 }) }));
+  assert.equal(nonTaxableOf(usedUp, UNIFORM).amount, 0, 'this month already used the whole threshold');
+});
+
 test('the 13th month non-taxable ceiling is consumed in the order the bonuses were selected', () => {
   const transaction = baseTransaction({ config: { thirteenthMonth: { enabled: true, basis: 'Pre-defined (Computational Basis)', ntThreshold: 90000, bonusTypes: ['13th Month Pay'] } } });
   const line = lineFor('EMP-1001', transaction);
@@ -325,7 +362,8 @@ test('deselecting an agency stops only that agency', () => {
 
 test('taxable income is taxable gross less non-taxable earnings and the statutory share', () => {
   const line = lineFor('EMP-1002');
-  const taxableGross = line.basicPay + line.taxableEarnings + line.taxableBonus;
+  // Absences, tardiness and undertime are unearned basic pay, so they are not part of taxable gross.
+  const taxableGross = Math.max(0, line.basicPay - line.attendanceDeduction) + line.taxableEarnings + line.taxableBonus;
   assert.equal(line.taxableIncome, Number((taxableGross + line.nonTaxableEarnings + line.nonTaxableBonus - (line.nonTaxableEarnings + line.nonTaxableBonus) - line.statutory.employeeTotal).toFixed(2)));
 });
 
@@ -521,4 +559,142 @@ test('a posted run contributes its own figures to the year-to-date balances', ()
   assert.equal(contribution.taxWithheld, line.withholdingTax);
   assert.equal(contribution.basicEarnings, line.basicPay);
   assert.equal(contribution.taxableEarnings, Number((line.basicPay + line.taxableEarnings + line.taxableBonus).toFixed(2)));
+});
+
+/* De Minimis shared threshold (30 Oct 2026): every earning tagged with the same De Minimis Benefit shares one threshold. */
+const SHARED = ['Christmas Jacket', 'Christmas Gift Certificate'];
+const withSharedEarnings = () => hrm.salaryInformation.map(info => (info.employeeId !== 'EMP-1001' ? info : {
+  ...info,
+  earnings: [...info.earnings, ...SHARED.map((name, index) => ({
+    dateCreated: '01/01/2025', earningCode: `EXA-10${index + 1}`, earningName: name, earningsAmount: 10000, classification: 'De Minimis',
+    frequency: 'Monthly', taxability: 'Non-taxable', effectivityDate: '01/01/2025', periodStart: '01/01/2025', periodEnd: '12/31/2025', holdDate: '-',
+  }))],
+}));
+const sharedConfig = { earnings: SHARED.map((name, index) => ({ code: `EXA-10${index + 1}`, name, classification: 'De Minimis', deMinimisBenefit: UNIFORM, deMinimisAdjustment: 'Meal Allowance' })) };
+const uniformGroup = [UNIFORM, ...SHARED];
+const nonTaxableUnder = line => line.earnings.filter(item => item.classification === 'De Minimis' && uniformGroup.includes(item.name)).reduce((sum, item) => sum + item.amount, 0);
+const grossUnder = (ctx) => {
+  const free = lineFor('EMP-1001', baseTransaction(), context({ ...ctx, statutory: { ...context().statutory, deMinimis: { ...context().statutory.deMinimis, rows: context().statutory.deMinimis.rows.map(row => (row.benefitName === UNIFORM ? { ...row, ceiling: 1e9 } : row)) } } }));
+  return nonTaxableUnder(free);
+};
+
+test('earnings tagged with the same De Minimis Benefit share one threshold within a payroll', () => {
+  const ctx = { salaryInformation: withSharedEarnings(), serviceConfig: sharedConfig, deMinimisUsed: {} };
+  const paid = grossUnder(ctx);
+  assert.ok(paid > 7000, 'the three earnings together pay more than the ₱7,000 threshold');
+  const line = lineFor('EMP-1001', baseTransaction(), context(ctx));
+  assert.equal(nonTaxableUnder(line), 7000, 'only ₱7,000 stays non-taxable across all three, not ₱7,000 each');
+  const excess = line.earnings.filter(item => item.classification === 'Taxable Allowance' && /De Minimis|ceiling/.test(String(item.source || '')));
+  assert.equal(Math.round(excess.reduce((sum, item) => sum + item.amount, 0) * 100) / 100, Math.round((paid - 7000) * 100) / 100, 'the rest is taxable');
+  line.earnings.filter(item => item.classification === 'De Minimis' && uniformGroup.includes(item.name)).forEach(item => assert.equal(item.deMinimisBenefit, UNIFORM, 'each line carries its benefit'));
+});
+
+test('earlier payrolls count against the shared threshold, under the benefit or the old earning name', () => {
+  const ctx = { salaryInformation: withSharedEarnings(), serviceConfig: sharedConfig };
+  const byBenefit = lineFor('EMP-1001', baseTransaction(), context({ ...ctx, deMinimisUsed: deMinimisPaid(UNIFORM, 6900) }));
+  assert.equal(nonTaxableUnder(byBenefit), 100, 'only the ₱100 Remaining Threshold is left for all three');
+  const byOldName = lineFor('EMP-1001', baseTransaction(), context({ ...ctx, deMinimisUsed: { ...deMinimisPaid('Christmas Jacket', 4000), ...deMinimisPaid(UNIFORM, 3000) } }));
+  assert.equal(nonTaxableUnder(byOldName), 0, 'what the jacket used before counts for the gift certificate too');
+});
+
+test('an earning under a different De Minimis Benefit keeps its own threshold', () => {
+  const line = lineFor('EMP-1001', baseTransaction(), context({ salaryInformation: withSharedEarnings(), serviceConfig: sharedConfig, deMinimisUsed: deMinimisPaid(UNIFORM, 7000) }));
+  const rice = line.earnings.find(item => item.name === 'Rice Subsidy' && item.classification === 'De Minimis');
+  assert.ok(rice && rice.amount > 0, 'Rice Subsidy is not touched by the used-up uniform threshold');
+});
+
+
+/* Absences, tardiness and undertime reduce taxable income (agreed 9 Jul 2026). */
+test('absences, tardiness and undertime come off taxable income before withholding tax', () => {
+  const line = lineFor('EMP-1003');
+  assert.ok(line.attendanceDeduction > 0, 'the sample employee has absences, lates and undertime in the cut-off');
+  const attendanceLines = line.deductions.filter(item => ['Absences', 'Tardiness', 'Undertime', 'Leave without pay'].includes(item.name));
+  const collected = attendanceLines.reduce((total, item) => total + Number(item.due ?? item.amount ?? 0), 0);
+  assert.equal(Math.round(collected * 100) / 100, line.attendanceDeduction, 'the amount taken off taxable income is the amount priced as attendance deductions');
+  const expected = Number((line.basicPay - line.attendanceDeduction + line.taxableEarnings + line.taxableBonus - line.statutory.employeeTotal).toFixed(2));
+  assert.equal(line.taxableIncome, expected);
+  const noAttendance = lineFor('EMP-1003', baseTransaction({ config: { computeAttendanceAdjustment: { absences: false, late: false, undertime: false } } }));
+  assert.ok(line.withholdingTax < noAttendance.withholdingTax, 'less tax is withheld once the unearned pay is taken off');
+});
+
+/* Four-weekly (13 payrolls a year): a payroll can be run for it and it is taxed, not left at zero. */
+test('a Four-weekly payroll pays 12/13 of the monthly rate and withholds tax from the derived table', () => {
+  const base = findRosterEmployee('EMP-1002');
+  const employee = { ...base, payroll: { ...base.payroll, paymentMode: 'Four-weekly' } };
+  const transaction = baseTransaction({ paymentMode: 'Four-weekly', frequency: 'Every Payroll', periodStart: '2025-11-03', periodEnd: '2025-11-30', timekeepingStart: '2025-11-01', timekeepingEnd: '2025-11-28', config: { computeAttendanceAdjustment: { absences: false, late: false, undertime: false } } });
+  const line = computeEmployeeLine({ employee, transaction, context: context() });
+  assert.equal(line.status, 'Computed', 'a Four-weekly employee is included in a Four-weekly run');
+  assert.equal(line.basicPay, Math.round(base.payroll.monthlyRate * 12 / 13 * 100) / 100);
+  assert.ok(line.withholdingTax > 0, 'tax is withheld even though the BIR table has no Four-weekly column');
+  const tax = effectiveVersionIn(statutoryData, 'tax', '2025-11-30');
+  assert.equal(line.withholdingTax, graduatedTax(tax, line.taxableIncome, 'Four-weekly').tax);
+  const semiMonthly = computeEmployeeLine({ employee: base, transaction: baseTransaction(), context: context() });
+  assert.ok(Math.abs(line.statutory.employeeTotal * 13 - semiMonthly.statutory.employeeTotal * 24) < 1, 'a year of statutory shares comes to the same total, give or take per-payroll rounding');
+});
+
+test('the Four-weekly tax brackets are the monthly ones scaled by 12/13', () => {
+  const tax = effectiveVersionIn(statutoryData, 'tax', '2025-11-30');
+  [10000, 25000, 60000, 200000].forEach(amount => {
+    const fourWeekly = graduatedTax(tax, amount, 'Four-weekly').tax;
+    const annual = graduatedTax(effectiveVersionIn(statutoryData, 'annualTax', '2025-11-30'), amount * 13, 'Annual').tax / 13;
+    assert.ok(Math.abs(fourWeekly - annual) < 1, `₱${amount} a period: ${fourWeekly} vs the annual table ÷ 13 ${annual.toFixed(2)}`);
+  });
+});
+
+test('Four-weekly can be picked when creating a payroll transaction', () => {
+  assert.equal(PERIODS_PER_YEAR['Four-weekly'], 13);
+});
+
+test('Weekly and Bi-weekly basic pay spread the monthly rate over 52 and 26 payrolls, not half a month each', () => {
+  const base = findRosterEmployee('EMP-1002');
+  [['Weekly', 52], ['Bi-weekly', 26]].forEach(([mode, perYear]) => {
+    const employee = { ...base, payroll: { ...base.payroll, paymentMode: mode } };
+    const line = computeEmployeeLine({ employee, transaction: baseTransaction({ paymentMode: mode, frequency: 'Every Payroll' }), context: context() });
+    assert.equal(line.basicPay, Math.round(base.payroll.monthlyRate * 12 / perYear * 100) / 100, mode);
+  });
+});
+
+/* Bonus Configuration › Threshold Splitting: how much of the remaining non-taxable Bonus Threshold a bonus may use. */
+const bonusRun = (setups, bonuses = [['Performance Bonus', 100000]]) => {
+  const employee = findRosterEmployee('EMP-1001');
+  const transaction = baseTransaction({ config: { thirteenthMonth: { enabled: true, basis: 'Pre-defined (Computational Basis)', ntThreshold: 90000, bonusTypes: bonuses.map(([name]) => name) } } });
+  const registers = { earnings: [], deductions: [], payCodes: [], bonuses: bonuses.map(([name, amount]) => ({ employee: `${employee.code} · ${employee.name}`, name, amount })) };
+  const line = lineFor('EMP-1001', transaction, context({ registers, serviceConfig: { bonuses: setups } }));
+  const remaining = Math.max(0, 90000 - Number(employee.ytd?.bonusPaid || 0) - Number(employee.previousEmployer?.nontaxableBonus || 0));
+  return { line, remaining, bonus: name => line.bonuses.find(item => item.name === name) };
+};
+const setup = (extra) => ({ name: 'Performance Bonus', type: 'Performance Bonus', taxability: 'Non-taxable', status: 'Active', ...extra });
+
+test('a Percentage Threshold Splitting lets a bonus use only that share of the remaining threshold', () => {
+  const { bonus, remaining } = bonusRun([setup({ thresholdSplittingType: 'Percentage', thresholdSplitting: '50', adjustmentAfterThreshold: 'Performance Bonus - Taxable' })]);
+  assert.ok(remaining > 0);
+  const paid = bonus('Performance Bonus');
+  assert.equal(paid.nonTaxable, Math.round(remaining * 50) / 100);
+  assert.equal(paid.taxable, Math.round((100000 - paid.nonTaxable) * 100) / 100);
+  assert.equal(paid.taxableAs, 'Performance Bonus - Taxable', 'the excess is paid as the Adjustment after Threshold bonus');
+});
+
+test('an Amount Threshold Splitting caps the non-taxable part at that amount, never above what remains', () => {
+  const { bonus, remaining } = bonusRun([setup({ thresholdSplittingType: 'Amount', thresholdSplitting: '20000' })]);
+  assert.equal(bonus('Performance Bonus').nonTaxable, Math.min(20000, remaining));
+  const over = bonusRun([setup({ thresholdSplittingType: 'Amount', thresholdSplitting: '500000' })]);
+  assert.equal(over.bonus('Performance Bonus').nonTaxable, Math.min(100000, over.remaining));
+});
+
+test('a Taxable bonus uses none of the threshold, and no setup or 100% keeps the standard treatment', () => {
+  assert.equal(bonusRun([setup({ taxability: 'Taxable' })]).bonus('Performance Bonus').nonTaxable, 0);
+  const standard = bonusRun([]);
+  const full = bonusRun([setup({ thresholdSplittingType: 'Percentage', thresholdSplitting: '100' })]);
+  assert.equal(standard.bonus('Performance Bonus').nonTaxable, Math.min(100000, standard.remaining));
+  assert.equal(full.bonus('Performance Bonus').nonTaxable, standard.bonus('Performance Bonus').nonTaxable);
+});
+
+test('what one bonus leaves of the threshold is there for the next', () => {
+  const { bonus, remaining } = bonusRun(
+    [setup({ thresholdSplittingType: 'Percentage', thresholdSplitting: '25' }), { name: 'Signing Bonus', type: 'Signing Bonus', taxability: 'Non-taxable', status: 'Active' }],
+    [['Performance Bonus', 100000], ['Signing Bonus', 100000]],
+  );
+  const first = bonus('Performance Bonus').nonTaxable;
+  assert.equal(first, Math.round(remaining * 25) / 100);
+  assert.equal(bonus('Signing Bonus').nonTaxable, Math.round((remaining - first) * 100) / 100);
 });

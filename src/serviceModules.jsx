@@ -101,7 +101,7 @@ const FREQUENCY_BY_MODE = Object.freeze({
   Daily: ['Calendar View'],
   Yearly: ['Yearly'],
   'Piece-rate': ['Per work completed'],
-  'Four-weekly': ['Every Payroll', 'First Payroll', 'Second Payroll'],
+  'Four-weekly': ['Every Payroll'],
   Quarterly: ['Every Payroll', 'First Quarter', 'Second Quarter', 'Third Quarter', 'Fourth Quarter'],
 });
 export const PAYROLL_PERIODS = Object.freeze(['Every Payroll', 'First Half', 'Second Half']);
@@ -262,10 +262,11 @@ const baseModuleDefinitions = {
           { key: 'autoCompute', label: 'Auto-compute?', type: 'boolean', required: true },
           // Auto-compute opens everything that computes the earning; they are hidden when it is No.
           { key: 'computationBasis', label: 'Computation Basis', type: 'select', options: COMPUTATION_BASES, required: true, half: true, visible: draft => draft.autoCompute === 'Yes' },
-          { key: 'variableAllowance', label: 'Variable Allowance', type: 'select', searchable: true, options: ['Variable Allowance 1', 'Variable Allowance 2', 'Not applicable'], required: true, half: true, visible: draft => draft.autoCompute === 'Yes' && /Variable Allowance/.test(draft.computationBasis || '') },
+          { key: 'variableAllowance', label: 'Variable Allowance', type: 'select', searchable: true, options: () => referenceValues('variable-allowances'), required: true, half: true, visible: draft => draft.autoCompute === 'Yes' && /Variable Allowance/.test(draft.computationBasis || '') },
           { key: 'negativeComputation', label: 'Negative Computation?', type: 'boolean', half: true, visible: draft => draft.autoCompute === 'Yes' },
           { key: 'defaultAmount', label: 'Amount', type: 'number', required: true, half: true, visible: draft => draft.autoCompute === 'Yes' && draft.computationBasis === 'Amount' },
-          { key: 'unit', label: 'Unit', type: 'select', options: ['Daily', 'Hourly'], half: true, visible: draft => draft.autoCompute === 'Yes' },
+          // Daily, Hourly or Per Minute; Daily by default (30 Oct 2026).
+          { key: 'unit', label: 'Unit', type: 'select', options: ['Daily', 'Hourly', 'Per Minute'], half: true, visible: draft => draft.autoCompute === 'Yes' },
           { key: 'taxability', label: 'Taxability', type: 'select', options: ['Taxable', 'Non-taxable'], required: true, half: true, rowStart: true },
           { key: 'classification', label: 'Non-taxable Classification', type: 'select', searchable: true, half: true, options: draft => EARNING_CLASSIFICATIONS[draft.taxability] || [...EARNING_CLASSIFICATIONS.Taxable, ...EARNING_CLASSIFICATIONS['Non-taxable']], required: true, visible: draft => draft.taxability === 'Non-taxable' },
           { key: 'includedInRate', label: 'Included in computing the daily/hourly rate?', type: 'boolean', required: true, visible: draft => ['De Minimis', 'Other Non-taxable'].includes(draft.classification) },
@@ -274,7 +275,7 @@ const baseModuleDefinitions = {
           { key: 'deMinimisBasis', label: 'Threshold Basis', type: 'readonly', show: draft => deMinimisRule(draft)?.frequency || '—', half: true, visible: draft => draft.classification === 'De Minimis' },
           { key: 'deMinimisEffective', label: 'Threshold Effective Date', type: 'readonly', show: () => '01/01/2026', half: true, visible: draft => draft.classification === 'De Minimis' },
           // Once the De Minimis threshold is used up, the excess is taken off this benefit and paid under the earning chosen here (required).
-          { key: 'deMinimisAdjustment', label: 'Adjustment after Threshold', type: 'select', searchable: true, required: true, options: (draft, { companyId } = {}) => [...new Set(readServiceConfiguration('earnings', companyId).filter(item => (item.status || 'Active') === 'Active' && item.id !== draft.id && item.name !== draft.name).map(item => item.name).filter(Boolean))], half: true, visible: draft => draft.classification === 'De Minimis' && draft.taxability === 'Non-taxable' },
+          { key: 'deMinimisAdjustment', label: 'Adjustment after Threshold', type: 'select', searchable: true, required: true, options: (draft, { companyId } = {}) => [...new Set(readServiceConfiguration('earnings', companyId).filter(item => (item.status || 'Active') === 'Active' && item.taxability === 'Taxable' && item.id !== draft.id && item.name !== draft.name).map(item => item.name).filter(Boolean))], half: true, visible: draft => draft.classification === 'De Minimis' && draft.taxability === 'Non-taxable' },
           // Which earning a "specific earning" Gross Up applies to. The Gross Up policy decides how and for whom.
           { key: 'grossUp', label: 'Gross up this earning?', type: 'boolean', required: true, visible: draft => draft.taxability === 'Taxable' },
           // The workdays a year, entered for any earning; optional.
@@ -314,7 +315,7 @@ const baseModuleDefinitions = {
     // A taxability change keeps only a classification that taxability still allows.
     derive: (draft, key) => (key === 'taxability' && !(EARNING_CLASSIFICATIONS[draft.taxability] || []).includes(draft.classification)
       ? { classification: EARNING_CLASSIFICATIONS[draft.taxability]?.[0] || '' } : null),
-    defaults: { type: 'Normal', paymentMode: 'Semi-monthly', frequency: 'Every Payroll', ...DATE_SET_DEFAULTS, status: 'Active', cappedEarning: 'No', adjustIfAbsent: 'No', minimumAbsent: '0', autoCompute: 'Yes', grossUp: 'No', defaultAmount: '0', eligibleForReclassification: 'No', reclassDirection: 'Taxable to non-taxable', reclassPriority: '1', reclassCapBasis: 'No limit', reclassCap: '0', computationBasis: 'Current Basic Pay', variableAllowance: 'Variable Allowance 1', unit: 'Daily', negativeComputation: 'No', taxability: 'Non-taxable', classification: 'De Minimis', deMinimisBenefit: 'Rice Subsidy', includedInRate: 'No', workDays: '', glBreakdown: 'Per Employee', glName: 'General Ledger Name 1', subGlName: 'Account Name' },
+    defaults: { type: 'Normal', paymentMode: 'Semi-monthly', frequency: 'Every Payroll', ...DATE_SET_DEFAULTS, status: 'Active', cappedEarning: 'No', adjustIfAbsent: 'No', minimumAbsent: '0', autoCompute: 'Yes', grossUp: 'No', defaultAmount: '0', eligibleForReclassification: 'No', reclassDirection: 'Taxable to non-taxable', reclassPriority: '1', reclassCapBasis: 'No limit', reclassCap: '0', computationBasis: 'Current Basic Pay', variableAllowance: '', unit: 'Daily', negativeComputation: 'No', taxability: 'Non-taxable', classification: 'De Minimis', deMinimisBenefit: 'Rice Subsidy', includedInRate: 'No', workDays: '', glBreakdown: 'Per Employee', glName: 'General Ledger Name 1', subGlName: 'Account Name' },
     rows: [
       ['47218653', 'Salary', 'Normal'], ['47218654', 'Lecture Fee', 'Normal'], ['47218655', 'Basic Pay Adjustment', 'Basic Pay Adjustment'], ['47218656', 'Clothing Allowance', 'Allowance'], ['47218657', 'Special Privilege Leave', 'Special Privilege Leave'], ['47218658', 'Transportation Reimbursement', 'Reimbursement'], ['47218659', 'Undertime Adjustment', 'Undertime'], ['47218660', 'Late Adjustment', 'Late'], ['47218661', 'Meal Allowance', 'Allowance', { defaultAmount: '1500' }], ['47218662', 'Night Differential', 'Normal'],
       // Tagged for retirement so the Retirement engine can resolve its salary
@@ -345,7 +346,7 @@ const baseModuleDefinitions = {
         { key: 'autoCompute', label: 'Auto-compute?', type: 'boolean', required: true, half: true },
         // Auto-compute opens everything that computes the bonus; they are hidden when it is No.
         { key: 'computationBasis', label: 'Computation Basis', type: 'select', options: COMPUTATION_BASES, required: true, half: true, visible: draft => draft.autoCompute === 'Yes' },
-        { key: 'variableAllowance', label: 'Variable Allowance', type: 'select', searchable: true, options: ['Variable Allowance 1', 'Variable Allowance 2', 'Not applicable'], required: true, half: true, visible: draft => draft.autoCompute === 'Yes' && /Variable Allowance/.test(draft.computationBasis || '') },
+        { key: 'variableAllowance', label: 'Variable Allowance', type: 'select', searchable: true, options: () => referenceValues('variable-allowances'), required: true, half: true, visible: draft => draft.autoCompute === 'Yes' && /Variable Allowance/.test(draft.computationBasis || '') },
         { key: 'negativeComputation', label: 'Negative Computation?', type: 'boolean', half: true, visible: draft => draft.autoCompute === 'Yes' },
         { key: 'defaultAmount', label: 'Amount', type: 'number', required: true, half: true, visible: draft => draft.autoCompute === 'Yes' && draft.computationBasis === 'Amount' },
         { key: 'unit', label: 'Unit', type: 'select', options: ['Daily', 'Hourly'], half: true, visible: draft => draft.autoCompute === 'Yes' },
@@ -485,7 +486,13 @@ const baseModuleDefinitions = {
       { key: 'applicability', label: 'Employee Group', kind: 'group' }, { key: 'status', label: 'Status', kind: 'list', options: ['Active', 'Inactive'] },
     ],
     // Interest Amount fills in from the principal, the annual rate and the term.
-    derive: (draft, key) => (['principal', 'interest', 'terms'].includes(key) ? { interestAmount: String(loanInterest(draft)) } : null),
+    // Amortization fills in as (principal + interest) ÷ terms; it can still be changed.
+    derive: (draft, key) => {
+      if (!['principal', 'interest', 'terms'].includes(key)) return null;
+      const interestAmount = loanInterest(draft);
+      const terms = Number(draft.terms || 0);
+      return { interestAmount: String(interestAmount), ...(terms > 0 ? { amortization: String(Math.round((Number(draft.principal || 0) + Number(interestAmount || 0)) / terms * 100) / 100) } : {}) };
+    },
     defaults: { type: 'Salary Loan', principal: '100000', interest: '5', terms: '12', interestAmount: '5000', amortization: '8750', paymentMode: 'Monthly', frequency: 'Every Payroll', ...DATE_SET_DEFAULTS, balanceHandling: 'Partial Deduction', interestMethod: 'Simple', status: 'Active' },
     rows: [['CL-001', 'Employee Salary Loan', 'Salary Loan', { principal: '30000', interestAmount: '1500', amortization: '2500', hierarchyPriority: '11' }], ['CL-002', 'Emergency Assistance', 'Emergency Loan', { principal: '15000', interestAmount: '750', amortization: '1500', hierarchyPriority: '12' }], ['CL-003', 'School Support Loan', 'Educational Loan', { principal: '18000', interestAmount: '900', amortization: '1500', hierarchyPriority: '13' }], ['CL-004', 'Calamity Assistance', 'Calamity Loan', { principal: '12000', interestAmount: '600', amortization: '1000', hierarchyPriority: '14' }]],
   },
@@ -1943,7 +1950,19 @@ export function ServiceConfiguration({ moduleKey, companyId = readActiveCompanyI
     appendAuditEvent({ companyId, actor, action, entityType: def.title, entityId: record.code, summary: `${record.code} · ${summary}`, changes, reason, effectiveDate });
   };
 
+  // De Minimis (25 Nov 2026): the Adjustment after Threshold is an active taxable earning, and an earning that takes a
+  // De Minimis excess cannot be made inactive, non-taxable or renamed, or deleted, while the link stands.
+  const excessLinksTo = record => (moduleKey === 'earnings' ? records.filter(item => item.id !== record.id && item.classification === 'De Minimis' && (item.status || 'Active') === 'Active' && item.deMinimisAdjustment && item.deMinimisAdjustment === record.name) : []);
   const save = (draft, audit = {}) => {
+    if (moduleKey === 'earnings' && draft.taxability === 'Non-taxable' && draft.classification === 'De Minimis' && draft.deMinimisAdjustment) {
+      const target = records.find(item => item.name === draft.deMinimisAdjustment && item.id !== draft.id);
+      if (!target || (target.status || 'Active') !== 'Active' || target.taxability !== 'Taxable') { notify({ type: 'error', message: `Adjustment after Threshold must be an active taxable earning. ${draft.deMinimisAdjustment} is not.` }); return; }
+    }
+    const before = records.find(record => record.id === draft.id);
+    const linked = before ? excessLinksTo(before) : [];
+    if (linked.length && ((draft.status || 'Active') !== 'Active' || draft.taxability !== 'Taxable' || draft.name !== before.name)) {
+      notify({ type: 'error', message: `${before.name} takes the De Minimis excess of ${linked.map(item => item.name).join(', ')}. Change their Adjustment after Threshold first.` }); return;
+    }
     const duplicate = records.some(record => record.id !== draft.id && record.code.toLowerCase() === draft.code.toLowerCase());
     if (duplicate) { notify({ type: 'error', message: `${draft.code} already exists. Use a unique code.` }); return; }
     const sameName = draft.name && records.find(record => record.id !== draft.id && String(record.name || '').trim().toLowerCase() === String(draft.name).trim().toLowerCase());
@@ -2068,6 +2087,8 @@ export function ServiceConfiguration({ moduleKey, companyId = readActiveCompanyI
       {editing && <ConfigurationForm def={def} moduleKey={moduleKey} record={editing.id ? editing : null} companyId={companyId} clientView={clientLocked} onClose={() => setEditing(null)} onSave={save} />}
       {viewing && <ViewDrawer def={def} record={viewing} companyId={companyId} onClose={() => setViewing(null)} canEdit={mayEdit(viewing)} onEdit={record => { setViewing(null); setEditing(record); }} />}
       {deleting && (!clientLocked || clientFree) && <DeleteDialog def={def} record={deleting} onClose={() => setDeleting(null)} onDelete={() => {
+        const linkedFrom = excessLinksTo(deleting);
+        if (linkedFrom.length) { setDeleting(null); notify({ type: 'error', message: `${deleting.name} takes the De Minimis excess of ${linkedFrom.map(item => item.name).join(', ')}, so it cannot be deleted. Change their Adjustment after Threshold first.` }); return; }
         const holder = usedInPayroll(deleting, readUsedRuns(companyId));
         if (holder) { setDeleting(null); notify({ type: 'error', message: `${deleting.code} · ${deleting.name} is already used in ${holder.transactionNumber}, so it cannot be deleted. Set it to Inactive instead.` }); return; }
         setRecords(previous => previous.filter(record => record.id !== deleting.id)); syncHierarchies(moduleKey, companyId, deleting.name, null); recordChange({ action: 'ConfigurationDeleted', summary: `${def.title} deleted`, record: deleting }); setDeleting(null); notify({ type: 'success', message: `${def.title} deleted successfully.` }); }} />}

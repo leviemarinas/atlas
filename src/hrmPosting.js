@@ -112,7 +112,8 @@ const registerPostings = {
       payrollCutoffEnd: text(details.endDate || details.periodEndDate),
       deductionAmount: num(details.loanAmortization || details.monthlyDeduction || details.monthlyAmortization || details.deductionAmount),
       paymentMode: text(details.paymentMode) || 'Monthly',
-      frequency: text(details.frequency) || 'Every Payroll',
+      // Atlas ticks the payrolls; both ticked is every payroll.
+      frequency: Array.isArray(details.frequency) ? (details.frequency.length === 2 ? 'Every Payroll' : details.frequency.join(', ')) : (text(details.frequency) || 'Every Payroll'),
       attachments: details.attachments || [],
     }),
   },

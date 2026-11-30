@@ -35,6 +35,7 @@ const {
   applyAction,
   buildPayrollContext,
   capabilitiesOf,
+  deMinimisUsedFor,
   deletePayrollRun,
   lockHeldBy,
   newPayrollRun,
@@ -349,4 +350,30 @@ test('a payout after the year end does not move a run to the next year table', (
   assert.equal(context.statutory.philhealth.code, 'PHIC-2025-001');
   const next = buildPayrollContext({ companyId: COMPANY, run: makeRun({ payoutDate: '2026-01-15', periodStart: '2026-01-01', periodEnd: '2026-01-15' }), hrmData });
   assert.equal(next.statutory.philhealth.code, 'PHIC-2026-001', 'a cut-off on or after the effective date uses the new table');
+});
+
+test('De Minimis Used Threshold adds what earlier, not cancelled, payrolls of the year paid, by year and by month', () => {
+  const line = amount => ({ employeeId: 'EMP-1001', status: 'Computed', earnings: [{ name: 'Rice Subsidy', classification: 'De Minimis', amount }, { name: 'Salary', classification: 'Taxable Basic', amount: 40000 }] });
+  const runs = [
+    { id: 'a', status: 'Posted', periodEnd: '2026-01-31', result: { lines: [line(2000)] } },
+    { id: 'b', status: 'Approved', periodEnd: '2026-02-15', result: { lines: [line(1000)] } },
+    { id: 'c', status: 'Cancelled', periodEnd: '2026-02-28', result: { lines: [line(5000)] } },
+    { id: 'd', status: 'Posted', periodEnd: '2025-12-31', result: { lines: [line(9000)] } },
+    { id: 'e', status: 'Draft', periodEnd: '2026-03-31', result: { lines: [line(700)] } },
+  ];
+  const used = deMinimisUsedFor(runs, { id: 'now', periodStart: '2026-02-16', periodEnd: '2026-02-28' })['EMP-1001|Rice Subsidy'];
+  assert.equal(used.year, 3000, 'January and the first half of February; not the cancelled run, last year or a later period');
+  assert.deepEqual(used.months, { '2026-01': 2000, '2026-02': 1000 });
+});
+
+test('De Minimis Used Threshold from earlier payrolls is recorded under the benefit', () => {
+  const line = (earnings) => ({ employeeId: 'EMP-1', status: 'Computed', earnings });
+  const runs = [{ id: 'jan', status: 'Posted', periodEnd: '2026-01-31', result: { lines: [line([
+    { name: 'Christmas Jacket', classification: 'De Minimis', deMinimisBenefit: 'Christmas and Anniversary Gifts', amount: 1000 },
+    { name: 'Christmas GC', classification: 'De Minimis', deMinimisBenefit: 'Christmas and Anniversary Gifts', amount: 2000 },
+    { name: 'Old Line', classification: 'De Minimis', amount: 500 },
+  ])] } }];
+  const used = deMinimisUsedFor(runs, { id: 'now', periodStart: '2026-02-01', periodEnd: '2026-02-15' });
+  assert.equal(used['EMP-1|Christmas and Anniversary Gifts'].year, 3000);
+  assert.equal(used['EMP-1|Old Line'].year, 500, 'a line saved without its benefit stays under its name');
 });

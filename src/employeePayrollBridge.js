@@ -104,6 +104,18 @@ function counts(row, run = {}) {
   return true;
 }
 
+/** The last day of a loan of `terms` months starting on `start`, in the same date format as `start`. */
+export function loanEndFromTerms(start, terms) {
+  const iso = toIso(start);
+  if (!iso || !(Number(terms) > 0)) return '';
+  const [year, month, day] = iso.split('-').map(Number);
+  // Same day `terms` months later (the last day of a shorter month), then the day before it.
+  const lastDay = new Date(Date.UTC(year, month - 1 + Number(terms) + 1, 0)).getUTCDate();
+  const end = new Date(Date.UTC(year, month - 1 + Number(terms), Math.min(day, lastDay)) - 86400000);
+  const [y, m, d] = [end.getUTCFullYear(), String(end.getUTCMonth() + 1).padStart(2, '0'), String(end.getUTCDate()).padStart(2, '0')];
+  return /^\d{4}-/.test(String(start)) ? `${y}-${m}-${d}` : `${m}/${d}/${y}`;
+}
+
 /** The basic pay entry in force on a date: the latest one effective on or before it, else the earliest one. */
 export function basicPayInForce(rows = [], onIso = '') {
   const dated = rows.map(row => ({ row, at: toIso(row.effectiveDate) || toIso(row.dateCreated) })).sort((a, b) => a.at.localeCompare(b.at));
@@ -250,10 +262,18 @@ export function overlayMasterfile({ employees = [], salaryInformation = [], loan
             ...(next.payroll || {}), payType: rates.payType, monthlyRate: rates.monthlyRate, monthlyBasic: rates.monthlyRate, dailyRate: rates.dailyRate, hourlyRate: rates.hourlyRate,
             annualRate: rates.annualRate, perMinuteRate: rates.perMinuteRate, factorDays: rates.workDays, workHoursPerDay: rates.workHours,
             mwe: row.mwe || 'No', ecolaPerDay: number(row.ecola),
+            // The Basic Pay entry before the one in force, for an earning computed on Previous Basic Pay.
+            previousMonthlyRate: (() => {
+              const from = toIso(row.effectiveDate) || toIso(row.dateCreated);
+              const earlier = entries.basicPay.filter(other => other !== row && (toIso(other.effectiveDate) || toIso(other.dateCreated)) < from);
+              const previous = basicPayInForce(earlier, from);
+              return previous ? ratesOfBasicPay(previous).monthlyRate : 0;
+            })(),
           },
         };
       }
     }
+    if (has(entries, 'allowances')) next = { ...next, variableAllowanceEntries: entries.allowances };
     if (has(entries, 'ytd')) next = { ...next, ytd: ytdFromRows(entries.ytd, next.ytd || {}, next.ytdPosted || {}, onIso.slice(0, 4)) };
     if (has(entries, 'previousEmployer')) next = { ...next, previousEmployer: previousEmployerFromRows(entries.previousEmployer, onIso.slice(0, 4)) };
     if (has(entries, 'statutory')) next = { ...next, masterfileStatutory: entries.statutory };
@@ -280,10 +300,19 @@ export function overlayMasterfile({ employees = [], salaryInformation = [], loan
       if (row) { const rates = ratesOfBasicPay(row); out.basicPay = [{ ...(info.basicPay?.[0] || {}), payType: rates.payType, basicPayAmount: number(row.amount), monthlyRate: rates.monthlyRate, dailyRate: rates.dailyRate, hourlyRate: rates.hourlyRate, annualRate: rates.annualRate, mwe: row.mwe || 'No', effectivityDate: row.effectiveDate }]; }
     }
     if (has(entries, 'earnings')) {
-      out.earnings = entries.earnings.filter(row => counts(row, run)).map(row => ({
-        earningCode: row.code || row.name, earningName: row.name, classification: engineClassification(row), frequency: engineFrequency(row), earningsAmount: number(row.amount),
-        periodStart: toIso(row.start) || toIso(row.effectiveDate), periodEnd: toIso(row.end), taxability: row.taxability, cappedEarning: row.cappedEarning, cappedAmount: number(row.cappedAmount),
-      }));
+      out.earnings = entries.earnings.filter(row => counts(row, run)).map(row => {
+        // Within or after the Start month, the Effectivity Date decides when payment begins; before it, payment begins with the
+        // Start month and the periods from the Effectivity Date are paid as retro pay (agreed 25 Nov 2026).
+        const start = toIso(row.start); const effective = toIso(row.effectiveDate);
+        const begins = [start, effective].filter(Boolean).sort().pop() || '';
+        return {
+          earningCode: row.code || row.name, earningName: row.name, classification: engineClassification(row), frequency: engineFrequency(row), earningsAmount: number(row.amount),
+          // No amount typed: payroll works it out from Earning Configuration › Auto-compute. A typed amount always wins.
+          ...(text(row.amount) === '' && !(row.currencies || []).length ? { autoCompute: true } : {}),
+          periodStart: begins, retroFrom: start && effective && effective < start ? effective : '', periodEnd: toIso(row.end), taxability: row.taxability, cappedEarning: row.cappedEarning, cappedAmount: number(row.cappedAmount),
+          deMinimisBenefit: row.deMinimisBenefit || '',
+        };
+      });
     }
     if (has(entries, 'deductions')) {
       out.companyDeductions = entries.deductions.filter(row => counts(row, run)).map(row => ({
@@ -448,6 +477,7 @@ export function inheritedEarningRows({ configs = [], employee = {}, existing = [
     .map(item => ({
       earningCode: item.code, earningName: item.name, earningsAmount: number(item.defaultAmount), classification: engineClassification({ name: item.name, taxability: item.taxability, classification: item.classification }),
       frequency: engineFrequency({ paymentMode: item.paymentMode }), periodStart: toIso(item.startDate) || toIso(item.effectivityDate), periodEnd: toIso(item.endDate), taxability: item.taxability, source: 'Earning Configuration',
+      ...(item.autoCompute === 'Yes' && item.computationBasis === 'Amount' ? { autoCompute: true } : {}),
     }));
 }
 
@@ -477,4 +507,68 @@ export function overtimeMultipliersFor(records = [], employee = {}, onDate = '')
     }
   });
   return result;
+}
+
+/* ------------------------------------------------ automatic Hold Dates set when a payroll is posted */
+
+const AUTO_HOLD_SECTIONS = Object.freeze(['earnings', 'bonuses', 'deductions', 'loans']);
+
+/**
+ * Posting a payroll sets the Hold Date the 25 Nov 2026 review agreed, to the date it was posted:
+ *  - a De Minimis earning whose threshold this payroll used up (its non-taxable part reached the threshold);
+ *  - every pay item of an employee whose final pay it is.
+ * Only items without a Hold Date are held; each is marked with the transaction that held it, so re-opening or
+ * cancelling that transaction can undo it. `defaultsFor(code, section)` gives the rows of an employee whose
+ * entries were never edited in the Masterfile. Returns what was held.
+ */
+export function applyPostingHolds(run, { roster = [], defaultsFor = () => [], storage = globalThis.localStorage } = {}) {
+  if (!run?.result || !['Posted', 'Locked'].includes(run.status)) return [];
+  const postedOn = toIso(run.postedAt) || new Date().toISOString().slice(0, 10);
+  const store = readEmployeePayrollStore(storage);
+  const held = [];
+  (run.result.lines || []).filter(line => line.status === 'Computed').forEach(line => {
+    const employee = roster.find(item => item.employeeId === line.employeeId);
+    const code = employee?.code;
+    if (!code) return;
+    const used = new Set((line.earnings || [])
+      .filter(item => item.classification === 'De Minimis' && item.ceiling != null && number(item.usedToDate) + number(item.amount) >= number(item.ceiling) - 0.005)
+      .map(item => item.name));
+    const sections = line.finalPay ? AUTO_HOLD_SECTIONS : used.size ? ['earnings'] : [];
+    if (!sections.length) return;
+    const entries = { ...(store[code] || {}) };
+    sections.forEach(key => {
+      const rows = Array.isArray(entries[key]) ? entries[key] : (defaultsFor(code, key) || []);
+      let changed = false;
+      const next = rows.map(row => {
+        const item = row.name || row.payItem || '';
+        if (toIso(row.holdDate) || !(line.finalPay || used.has(item))) return row;
+        changed = true;
+        const reason = line.finalPay ? 'Final pay posted' : 'De Minimis threshold used up';
+        held.push({ employeeCode: code, section: key, item, holdDate: postedOn, reason });
+        return { ...row, holdDate: postedOn, autoHold: { by: run.transactionNumber, reason } };
+      });
+      if (changed) entries[key] = next;
+    });
+    store[code] = entries;
+  });
+  if (held.length) writeEmployeePayrollStore(store, storage);
+  return held;
+}
+
+/** Re-opening or cancelling a posted payroll takes back the Hold Dates its posting set. Returns what was released. */
+export function releasePostingHolds(run, { storage = globalThis.localStorage } = {}) {
+  const store = readEmployeePayrollStore(storage);
+  const released = [];
+  Object.entries(store).forEach(([code, entries]) => AUTO_HOLD_SECTIONS.forEach(key => {
+    if (!Array.isArray(entries?.[key])) return;
+    if (!entries[key].some(row => row.autoHold?.by === run.transactionNumber)) return;
+    entries[key] = entries[key].map(row => {
+      if (row.autoHold?.by !== run.transactionNumber) return row;
+      released.push({ employeeCode: code, section: key, item: row.name || row.payItem || '' });
+      const { autoHold, ...rest } = row;
+      return { ...rest, holdDate: '' };
+    });
+  }));
+  if (released.length) writeEmployeePayrollStore(store, storage);
+  return released;
 }

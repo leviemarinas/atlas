@@ -717,6 +717,8 @@ export function buildPayrollContext({ companyId, run, hrmData, registers = {}, h
   return {
     // What earlier payrolls this month already collected, for the maximum-first schedule.
     statutoryCollected: statutoryCollectedFor(storedRuns, run),
+    // What earlier payrolls of the year paid of each De Minimis earning, for the Used Threshold.
+    deMinimisUsed: deMinimisUsedFor(storedRuns, run),
     // Year-to-date is the employee record plus what posted payrolls in the window collected.
     employees: fromMasterfile ? fromMasterfile.employees : baseEmployees,
     earlierUnposted: earlierUnposted(run, storedRuns).map(item => item.transactionNumber),
@@ -961,12 +963,12 @@ export const payrollReportCatalog = Object.freeze([
   },
   {
     key: 'journal', label: 'Payroll Entry (Journal)', group: 'Accounting',
-    description: 'The balanced accounting entry generated from the pay codes\' GL mapping.',
+    description: 'The balanced accounting entry: each pay item on its configured GL Name and Sub-GL Name, split by its GL Breakdown.',
     columns: [
       { key: 'account', label: 'GL Account' }, { key: 'description', label: 'Description' },
       { key: 'debitValue', label: 'Debit', money: true }, { key: 'creditValue', label: 'Credit', money: true },
     ],
-    build: (result, context = {}) => journalFor(result, context.registers?.payCodes || []).entries
+    build: (result, context = {}) => journalFor(result, context.registers?.payCodes || [], context.serviceConfig || {}).entries
       .map((entry, index) => ({ key: `je-${index}`, ...entry, debitValue: entry.debit, creditValue: entry.credit })),
   },
   {
@@ -1718,6 +1720,32 @@ export function leaveBalancesAfterConversion(balances = [], run = {}) {
  * employee id: the run's own earlier periods, whether posted or still open, never a cancelled one.
  * The maximum-first schedule takes the month's figure less this.
  */
+/**
+ * What earlier payrolls of the year already paid of each De Minimis earning as non-taxable, keyed
+ * "<employeeId>|<earning name>": the year's total and each month's, so payroll can apply an Annual or a
+ * Monthly De Minimis Threshold to what was actually paid. Cancelled transactions do not count.
+ */
+export function deMinimisUsedFor(runs = [], run = {}) {
+  const year = String(run.periodEnd || '').slice(0, 4);
+  const totals = {};
+  if (!year) return totals;
+  runs
+    // An Open transaction leaves the balances as they are; from Draft on, what it paid counts (agreed 25 Nov 2026).
+    .filter(row => row.id !== run.id && !['Cancelled', 'Open'].includes(row.status) && row.result && String(row.periodEnd || '').slice(0, 4) === year)
+    .filter(row => !run.periodStart || String(row.periodEnd) < String(run.periodStart))
+    .forEach(row => row.result.lines.filter(line => line.status === 'Computed').forEach(line => (line.earnings || []).filter(item => item.classification === 'De Minimis').forEach(item => {
+      // Recorded under the De Minimis Benefit, whose threshold every earning tagged with it shares (lines saved
+      // before the benefit was stamped on them are recorded under the earning's name).
+      const key = `${line.employeeId}|${item.deMinimisBenefit || item.name}`;
+      const month = String(row.periodEnd).slice(0, 7);
+      const current = totals[key] || { year: 0, months: {} };
+      current.year = round2(current.year + (Number(item.amount) || 0));
+      current.months[month] = round2((current.months[month] || 0) + (Number(item.amount) || 0));
+      totals[key] = current;
+    })));
+  return totals;
+}
+
 export function statutoryCollectedFor(runs = [], run = {}) {
   const month = String(run.periodEnd || '').slice(0, 7);
   const totals = {};

@@ -26,8 +26,14 @@ const rateFor = id => rateForEmployee(data, id);
 const build = definition => definition.build({ logs: data.timeLogs, employees, rateFor });
 const find = key => timekeepingReportCatalog.find(entry => entry.key === key);
 
-test('the catalog covers the eight reports the BRD names, each with its own columns', () => {
-  assert.equal(timekeepingReportCatalog.length, 8);
+// The five Atlas report types added 30 Nov 2026 (Phase 1 alignment). Three list exceptions, so seed data may have none;
+// Tenure reads the roster rather than the punches.
+const ATLAS_REPORTS = ['missing-time-in-out', 'unapproved-leave-absences', 'unauthorized-pending-ot', 'work-location', 'tenure'];
+const EXCEPTION_REPORTS = ['missing-time-in-out', 'unapproved-leave-absences', 'unauthorized-pending-ot'];
+
+test('the catalog covers the eight reports the BRD names and the five Atlas report types, each with its own columns', () => {
+  assert.equal(timekeepingReportCatalog.length, 13);
+  ATLAS_REPORTS.forEach(key => assert.ok(find(key), `${key} is in the catalog`));
   const brdIds = timekeepingReportCatalog.map(entry => entry.brdId);
   ['HT268', 'HT269', 'HT270', 'HT271', 'HT272', 'HT273'].forEach(id => {
     assert.ok(brdIds.includes(id), `${id} has a report`);
@@ -42,11 +48,11 @@ test('the catalog covers the eight reports the BRD names, each with its own colu
 });
 
 test('every report derives rows from the punch record', () => {
-  timekeepingReportCatalog.forEach(entry => {
+  timekeepingReportCatalog.filter(entry => !EXCEPTION_REPORTS.includes(entry.key)).forEach(entry => {
     assert.ok(build(entry).length > 0, `${entry.key} produces rows`);
   });
-  // No punches means no report rows anywhere - nothing is stored behind them.
-  timekeepingReportCatalog.forEach(entry => {
+  // No punches means no report rows anywhere - nothing is stored behind them (Tenure reads the roster).
+  timekeepingReportCatalog.filter(entry => entry.key !== 'tenure').forEach(entry => {
     assert.equal(entry.build({ logs: [], employees, rateFor }).length, 0, `${entry.key} is empty without punches`);
   });
 });
@@ -233,4 +239,20 @@ test('the new stores are registered in listFields so they survive a reload', () 
   assert.ok(reloaded.companyPolicies.some(row => row.policyId === 'pol-new'), 'an added policy is read back');
   assert.equal(reloaded.employeeCertifications.length, 1, 'a trimmed list is read back trimmed');
   assert.ok(Array.isArray(reloaded.medicalRecords) && reloaded.medicalRecords.length > 0, 'an untouched store keeps its defaults');
+});
+
+test('the Atlas exception reports pick out missing logs, unapproved absences and pending overtime', () => {
+  const employee = employees[0];
+  const logs = [
+    { logId: 'x1', employeeId: employee.employeeId, date: '2026-11-02', status: 'Present', timeIn: '09:00', timeOut: '', overtimeHours: 2, overtimeStatus: 'Pending', workLocation: 'Remote', workedHours: 8 },
+    { logId: 'x2', employeeId: employee.employeeId, date: '2026-11-03', status: 'Absent', overtimeHours: 0, workLocation: 'Office HQ', workedHours: 0 },
+    { logId: 'x3', employeeId: employee.employeeId, date: '2026-11-04', status: 'Present', timeIn: '09:00', timeOut: '18:00', overtimeHours: 1, overtimeStatus: 'Approved', workLocation: 'Office HQ', workedHours: 8 },
+  ];
+  const run = key => find(key).build({ logs, employees, rateFor });
+  assert.deepEqual(run('missing-time-in-out').map(row => row.missing), ['Time Out']);
+  assert.deepEqual(run('unapproved-leave-absences').map(row => row.date), ['2026-11-03']);
+  assert.deepEqual(run('unauthorized-pending-ot').map(row => row.overtimeHours), [2]);
+  const location = run('work-location').find(row => row.employeeId === employee.employeeId);
+  assert.equal(location.total, 2);
+  assert.equal(location.remote + location.office + location.other, location.total);
 });

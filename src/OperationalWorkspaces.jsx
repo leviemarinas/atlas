@@ -30,6 +30,8 @@ import { EnhancedReportShellWorkspace } from './EnhancedReports';
 import { BiometricIntegrationWorkspace, CompanyDatabasesWorkspace, CoreReportsWorkspace } from './CoreAdditions';
 import { FaqManagementWorkspace } from './FaqChatbot';
 import { CompanyManagementScreen, OvertimeConfigurationScreen, TicketingConfigurationScreen } from './atlasCore/SettingsScreens.jsx';
+import { EmployeeCarryOverScreen, SessionTimeoutScreen } from './atlasCore/SettingsExtras.jsx';
+import { CompanyRulesScreen } from './atlasCore/CompanyRulesScreen.jsx';
 import { AccessRightConfigurationScreen, AuditLogScreen, CalendarSettingsScreen, ChargeCodesScreen, CompanyOffboardingScreen, EmployeeOnboardingScreen, HappinessMeterScreen, NavigationConfigurationScreen, NotificationsScreen, SecurityConfigurationScreen, TicketFilingScreen, WellnessEventsScreen } from './atlasCore/CoreScreens.jsx';
 import { PayrollProcessingWorkspace } from './PayrollProcessing';
 import { TimeCorrectionWorkspace } from './TimeCorrectionWorkspace';
@@ -473,6 +475,9 @@ const delegatedWorkspaces = {
   companyManagement: ({ onBack, notify }) => <CompanyManagementScreen onBack={onBack} notify={notify} />,
   ticketingConfig: ({ onBack, notify }) => <TicketingConfigurationScreen onBack={onBack} notify={notify} />,
   overtimeConfig: ({ onBack, notify }) => <OvertimeConfigurationScreen onBack={onBack} notify={notify} />,
+  sessionTimeout: ({ onBack, notify }) => <SessionTimeoutScreen onBack={onBack} notify={notify} />,
+  employeeCarryOver: ({ onBack, notify }) => <EmployeeCarryOverScreen onBack={onBack} notify={notify} />,
+  atlasCompanyRules: ({ onBack, notify, companyId }) => <CompanyRulesScreen key={companyId} companyId={companyId} onBack={onBack} notify={notify} />,
   atlasCalendar: ({ onBack, notify, companyId }) => <CalendarSettingsScreen key={companyId} companyId={companyId} onBack={onBack} notify={notify} />,
   atlasOnboarding: ({ onBack, notify, companyId }) => <EmployeeOnboardingScreen key={companyId} companyId={companyId} onBack={onBack} notify={notify} />,
   atlasChargeCodes: ({ onBack, notify, companyId }) => <ChargeCodesScreen key={companyId} companyId={companyId} onBack={onBack} notify={notify} />,

@@ -13,12 +13,12 @@ import { CHARGE_CODES, LEAVE_TYPES, SHIFT_CATALOG } from './hrmData.js';
 
 /** The secondary sidebar of the Employee Self-service shell. */
 export const selfServiceGroups = Object.freeze([
-  { key: 'time-tracking', label: 'Time Tracking', icon: 'clock' },
   { key: 'leave-application', label: 'Leave Application', icon: 'suitcase' },
   { key: 'work-and-shift', label: 'Work and Shift', icon: 'calendar' },
   { key: 'cash-and-expense', label: 'Cash and Expense', icon: 'receipt' },
-  { key: 'loans', label: 'Loans', icon: 'bank' },
+  { key: 'time-tracking', label: 'Time Tracking', icon: 'clock' },
   { key: 'employee-requests', label: 'Employee Requests', icon: 'clipboard' },
+  { key: 'loans', label: 'Loans', icon: 'bank' },
 ]);
 
 export const APPLICATION_STATUS_TABS = Object.freeze(['All', 'Pending', 'Approved', 'Rejected']);
@@ -28,6 +28,8 @@ const proofUploadHint = 'Support for a single or bulk upload. Maximum file size 
 const reasonField = { key: 'reason', label: 'Reason', type: 'textarea', required: true, placeholder: 'Input reason' };
 const attachmentsField = { key: 'attachments', label: 'Upload Attachments', type: 'upload', hint: proofUploadHint };
 const applyForField = { key: 'applyFor', label: 'Apply For', type: 'radio', required: true, options: ['Myself', 'Other Employee'], default: 'Myself' };
+/** Atlas: Apply For ▸ Other Employee asks which employee (a team member). */
+const selectEmployeeField = { key: 'subordinateId', label: 'Select Employee', type: 'subordinate', required: true, showWhen: { applyFor: ['Other Employee'] } };
 
 const shiftOptions = SHIFT_CATALOG.map(shift => shift.name);
 
@@ -38,14 +40,16 @@ const auditColumns = [filedByColumn, actionedByColumn];
 
 const PAYMENT_MODES_SS = ['Semi-Monthly', 'Monthly', 'Weekly', 'Bi-Weekly'];
 const DEDUCTION_FREQUENCIES = ['Every Cutoff', 'First Payroll', 'Second Payroll'];
-const CURRENCIES = ['PHP', 'USD', 'EUR'];
+const CURRENCIES = ['PHP', 'USD', 'EUR', 'SGD', 'JPY', 'GBP', 'AUD', 'HKD'];
 const REIMBURSEMENT_TYPES = ['Transportation', 'Meals', 'Communication', 'Medical', 'Training', 'Travel & Accommodation'];
+const DEDUCTION_FREQUENCY_CHECKS = ['First Payroll', 'Second Payroll'];
 const deductionFields = [
-  { key: 'periodStartDate', label: 'Deduction Cutoff Start Date', type: 'date', section: 'Deduction' },
-  { key: 'periodEndDate', label: 'Deduction Cutoff End Date', type: 'date', section: 'Deduction' },
-  { key: 'deductionAmount', label: 'Deduction Amount', type: 'number', section: 'Deduction', placeholder: '0.00' },
-  { key: 'paymentMode', label: 'Payment Mode', type: 'select', section: 'Deduction', options: PAYMENT_MODES_SS },
-  { key: 'frequency', label: 'Frequency', type: 'select', section: 'Deduction', options: DEDUCTION_FREQUENCIES },
+  { key: 'periodStartDate', label: 'Deduction Cutoff Start Date', type: 'date', required: true, section: 'Deduction' },
+  { key: 'periodEndDate', label: 'Deduction Cutoff End Date', type: 'date', required: true, section: 'Deduction' },
+  { key: 'deductionAmount', label: 'Deduction Amount', type: 'number', required: true, section: 'Deduction', placeholder: '0.00' },
+  { key: 'paymentMode', label: 'Payment Mode', type: 'select', required: true, section: 'Deduction', options: PAYMENT_MODES_SS },
+  // Atlas: tick the payrolls the deduction is taken in.
+  { key: 'frequency', label: 'Frequency', type: 'checks', required: true, section: 'Deduction', options: DEDUCTION_FREQUENCY_CHECKS },
 ];
 
 /**
@@ -56,6 +60,7 @@ const deductionFields = [
 const baseDefinitions = [
   {
     key: 'time-correction',
+    selectsEmployee: true,
     group: 'time-tracking',
     requestType: REQUEST_TYPES.TIME_IN_OUT_CORRECTION,
     title: 'Time In/Out Correction Application',
@@ -80,14 +85,17 @@ const baseDefinitions = [
       { key: 'statusDate', label: 'Status Date', type: 'date' },
     ],
     fields: [
+      applyForField,
+      selectEmployeeField,
       { key: 'applicationDate', label: 'Application Date', type: 'date', readOnly: true },
-      { key: 'correctedEntry', label: 'Corrected Entry', type: 'radio', required: true, options: ['Time In', 'Time Out', 'Time In & Time Out'], default: 'Time In' },
+      { key: 'dateToCorrect', label: 'Select Date to Correct', type: 'date', required: true },
+      { key: 'correctedEntry', label: 'Corrected Entry', type: 'radio', options: ['Time In', 'Time Out', 'Time In & Time Out'], default: 'Time In' },
       { key: 'actualClockInDate', label: 'Actual Clock-in Date', type: 'date', section: 'Time In', showWhen: { correctedEntry: ['Time In', 'Time In & Time Out'] } },
-      { key: 'actualClockInTime', label: 'Actual Clock-in Time', type: 'time', section: 'Time In', showWhen: { correctedEntry: ['Time In', 'Time In & Time Out'] } },
+      { key: 'actualClockInTime', label: 'Actual Clock-in Time', type: 'select', optionsFrom: 'recordedTimes', section: 'Time In', showWhen: { correctedEntry: ['Time In', 'Time In & Time Out'] } },
       { key: 'correctedClockInDate', label: 'Corrected Clock-In Date', type: 'date', section: 'Time In', showWhen: { correctedEntry: ['Time In', 'Time In & Time Out'] } },
       { key: 'correctedClockInTime', label: 'Corrected Clock-In Time', type: 'time', section: 'Time In', showWhen: { correctedEntry: ['Time In', 'Time In & Time Out'] } },
       { key: 'actualClockOutDate', label: 'Actual Clock-out Date', type: 'date', section: 'Time Out', showWhen: { correctedEntry: ['Time Out', 'Time In & Time Out'] } },
-      { key: 'actualClockOutTime', label: 'Actual Clock-out Time', type: 'time', section: 'Time Out', showWhen: { correctedEntry: ['Time Out', 'Time In & Time Out'] } },
+      { key: 'actualClockOutTime', label: 'Actual Clock-out Time', type: 'select', optionsFrom: 'recordedTimes', section: 'Time Out', showWhen: { correctedEntry: ['Time Out', 'Time In & Time Out'] } },
       { key: 'correctedClockOutDate', label: 'Corrected Clock-out Date', type: 'date', section: 'Time Out', showWhen: { correctedEntry: ['Time Out', 'Time In & Time Out'] } },
       { key: 'correctedClockOutTime', label: 'Corrected Clock-out Time', type: 'time', section: 'Time Out', showWhen: { correctedEntry: ['Time Out', 'Time In & Time Out'] } },
       reasonField,
@@ -96,6 +104,7 @@ const baseDefinitions = [
   },
   {
     key: 'overtime',
+    selectsEmployee: true,
     group: 'time-tracking',
     requestType: REQUEST_TYPES.OVERTIME,
     title: 'Overtime Application',
@@ -117,6 +126,7 @@ const baseDefinitions = [
     ],
     fields: [
       applyForField,
+      selectEmployeeField,
       { key: 'applicationDate', label: 'Application Date', type: 'date', readOnly: true },
       { key: 'overtimeStartDate', label: 'Overtime Start Date', type: 'date', required: true },
       { key: 'overtimeStartTime', label: 'Overtime Start Time', type: 'time', required: true },
@@ -129,6 +139,7 @@ const baseDefinitions = [
   },
   {
     key: 'ot-offset',
+    retired: true,
     group: 'time-tracking',
     requestType: REQUEST_TYPES.OT_OFFSET,
     title: 'Offset of OT & Time Off Application',
@@ -161,6 +172,7 @@ const baseDefinitions = [
   },
   {
     key: 'leave',
+    selectsEmployee: true,
     group: 'leave-application',
     requestType: REQUEST_TYPES.LEAVE,
     title: 'Leave Application',
@@ -182,12 +194,14 @@ const baseDefinitions = [
     ],
     fields: [
       applyForField,
+      selectEmployeeField,
       { key: 'applicationDate', label: 'Application Date', type: 'date', readOnly: true },
-      { key: 'leaveType', label: 'Leave Type', type: 'select', required: true, options: LEAVE_TYPES },
+      { key: 'leaveType', label: 'Leave Type', type: 'select', required: true, optionsFrom: 'companyLeaveTypes' },
+      { key: 'dateSelection', label: 'Date Selection', type: 'radio', required: true, options: ['Range', 'Detailed'], default: 'Range' },
       { key: 'leaveStart', label: 'Start Date', type: 'date', required: true },
       { key: 'leaveEnd', label: 'End Date', type: 'date', required: true },
       // Whole day, or the first or second half of a day; a half day files 0.5 per date.
-      { key: 'durationType', label: 'Duration Type', type: 'radio', required: true, options: ['Whole Day', 'First Half', 'Second Half'], default: 'Whole Day' },
+      { key: 'durationType', label: 'Duration Type', type: 'radio', required: true, options: ['Whole Day', 'First Half', 'Second Half'], default: 'Whole Day', showWhen: { dateSelection: ['Detailed'] } },
       // Filed days are counted from the dates and checked against the balance
       // for the selected leave type rather than typed in by hand.
       { key: 'filedDays', label: 'Filed Days', type: 'derived', derivedFrom: 'leaveDays', readOnly: true, validate: 'withinLeaveBalance' },
@@ -197,6 +211,7 @@ const baseDefinitions = [
   },
   {
     key: 'time-off',
+    selectsEmployee: true,
     group: 'leave-application',
     requestType: REQUEST_TYPES.TIME_OFF,
     title: 'Time Off Application',
@@ -217,6 +232,7 @@ const baseDefinitions = [
     ],
     fields: [
       applyForField,
+      selectEmployeeField,
       { key: 'applicationDate', label: 'Application Date', type: 'date', readOnly: true },
       { key: 'effectiveDateStart', label: 'Effective Date Start', type: 'date', required: true },
       { key: 'startTime', label: 'Time Start', type: 'time' },
@@ -228,6 +244,7 @@ const baseDefinitions = [
   },
   {
     key: 'shift-change',
+    selectsEmployee: true,
     group: 'work-and-shift',
     requestType: REQUEST_TYPES.SHIFT_CHANGE,
     title: 'Shift Change Application',
@@ -242,23 +259,28 @@ const baseDefinitions = [
       { key: 'currentShiftSchedule', label: 'Current Shift Schedule' },
       { key: 'requestedShift', label: 'Requested Shift' },
       { key: 'requestedShiftSchedule', label: 'Requested Shift Schedule' },
-      { key: 'effectiveDate', label: 'Effective Date', type: 'date' },
+      { key: 'effectiveDate', label: 'Effective From', type: 'date' },
+      { key: 'effectiveTo', label: 'Effective To', type: 'date' },
       { key: 'reason', label: 'Reason' },
       { key: 'status', label: 'Status', type: 'status' },
       { key: 'statusDate', label: 'Status Date', type: 'date' },
     ],
     fields: [
       applyForField,
+      selectEmployeeField,
       { key: 'currentShift', label: 'Current Shift', type: 'select', required: true, options: shiftOptions },
       { key: 'currentShiftSchedule', label: 'Current Shift Schedule', type: 'derived', derivedFrom: 'currentShiftWindow', readOnly: true },
       { key: 'requestedShift', label: 'Requested Shift', type: 'select', required: true, options: shiftOptions, validate: 'differentFromCurrentShift' },
       { key: 'requestedShiftSchedule', label: 'Requested Shift Schedule', type: 'derived', derivedFrom: 'requestedShiftWindow', readOnly: true },
-      { key: 'effectiveDate', label: 'Effective Date', type: 'date', required: true },
+      { key: 'effectiveDate', label: 'Effective From', type: 'date', required: true },
+      { key: 'effectiveTo', label: 'Effective To', type: 'date' },
       reasonField,
+      { ...attachmentsField, hint: 'Optional. Maximum file size 2MB.' },
     ],
   },
   {
     key: 'official-business',
+    selectsEmployee: true,
     group: 'work-and-shift',
     requestType: REQUEST_TYPES.OFFICIAL_BUSINESS,
     title: 'Official Business Application',
@@ -285,19 +307,22 @@ const baseDefinitions = [
       { key: 'statusDate', label: 'Status Date', type: 'date' },
     ],
     fields: [
+      applyForField,
+      selectEmployeeField,
       { key: 'applicationDate', label: 'Application Date', type: 'date', readOnly: true },
       { key: 'activity', label: 'Activity', type: 'text', required: true, placeholder: 'Input activity name' },
       { key: 'location', label: 'Location', type: 'text', required: true, placeholder: 'Input location' },
       { key: 'startDate', label: 'Start Date', type: 'date', required: true },
       { key: 'endDate', label: 'End Date', type: 'date', required: true },
-      { key: 'startTime', label: 'Start Time', type: 'time', required: true },
-      { key: 'endTime', label: 'End Time', type: 'time', required: true },
+      { key: 'startTime', label: 'Start Time', type: 'time' },
+      { key: 'endTime', label: 'End Time', type: 'time' },
       { ...reasonField, label: 'Employee Remarks', placeholder: 'Input purpose/reason' },
       attachmentsField,
     ],
   },
   {
     key: 'transfer',
+    selectsEmployee: true,
     group: 'work-and-shift',
     requestType: REQUEST_TYPES.TRANSFER,
     title: 'Transfer Request Application',
@@ -319,12 +344,13 @@ const baseDefinitions = [
       { key: 'statusDate', label: 'Status Date', type: 'date' },
     ],
     fields: [
+      applyForField,
+      selectEmployeeField,
       { key: 'applicationDate', label: 'Application Date', type: 'date', readOnly: true },
-      { key: 'transferType', label: 'Transfer Type', type: 'select', required: true, options: ['Department', 'Division', 'Office Location'] },
+      { key: 'transferType', label: 'Transfer Type', type: 'radio', required: true, options: ['Department', 'Division', 'Office Location'], default: 'Department' },
       { key: 'currentAssignment', label: 'Current Assignment', type: 'derived', derivedFrom: 'currentDepartment', readOnly: true },
       { key: 'currentJobTitle', label: 'Current Job Title', type: 'derived', derivedFrom: 'currentPosition', readOnly: true },
-      { key: 'newAssignment', label: 'New Assignment', type: 'text', required: true, placeholder: 'Input new assignment' },
-      { key: 'newJobTitle', label: 'New Job Title', type: 'text', placeholder: 'Input new job title' },
+      { key: 'newAssignment', label: 'New Assignment', type: 'select', required: true, optionsFrom: 'transferTargets' },
       { key: 'effectivityDate', label: 'Effectivity Date', type: 'date', required: true },
       reasonField,
       attachmentsField,
@@ -390,6 +416,7 @@ const baseDefinitions = [
         { key: 'receiptDate', label: 'Receipt Date', type: 'date', required: true },
         { key: 'orNumber', label: 'Official Receipt Number', type: 'text', required: true },
         { key: 'description', label: 'Description', type: 'text', required: true },
+        { key: 'attachment', label: 'Attachment', type: 'text', required: true, placeholder: 'Receipt file name' },
       ] },
       { key: 'amount', label: 'Total Amount', type: 'derived', derivedFrom: 'recordsTotal', readOnly: true },
       attachmentsField,
@@ -429,10 +456,10 @@ const baseDefinitions = [
       { key: 'transactionNo', label: 'Transaction Number', type: 'derived', derivedFrom: 'transactionNumber', readOnly: true },
       { key: 'advanceType', label: 'Cash Advance Type', type: 'select', required: true, options: ['Official Travel Advance', 'Project Advance', 'Emergency Advance', 'Event Operations'] },
       { key: 'amount', label: 'Amount Requested', type: 'number', required: true, placeholder: 'e.g. 10000.00' },
-      { key: 'chargeCode', label: 'Charge Code', type: 'select', required: true, options: CHARGE_CODES },
-      { key: 'liquidationDeadline', label: 'Liquidation Deadline', type: 'date', required: true },
+      { key: 'chargeCode', label: 'Charge Code', type: 'select', options: CHARGE_CODES },
+      { key: 'liquidationDeadline', label: 'Liquidation Deadline', type: 'date' },
       { key: 'purpose', label: 'Purpose', type: 'textarea', required: true, placeholder: 'Describe itinerary / purpose of funds' },
-      { ...reasonField, label: 'Employee Remarks', required: false },
+      { ...reasonField, label: 'Employee Remarks', required: true },
       attachmentsField,
       { key: 'policyAgreed', label: 'I have read and agree to this policy.', type: 'checkbox', required: true },
       ...deductionFields,
@@ -473,8 +500,8 @@ const baseDefinitions = [
       { key: 'records', label: 'Liquidation Records', type: 'records', required: true, addLabel: 'Add Liquidation Record', recordFields: [
         { key: 'dateOfExpense', label: 'Date of Expense', type: 'date', required: true },
         { key: 'currency', label: 'Currency', type: 'select', required: true, options: CURRENCIES, default: 'PHP' },
-        { key: 'amount', label: 'Amount', type: 'number', required: true },
-        { key: 'description', label: 'Description', type: 'text', required: true },
+        { key: 'amount', label: 'Amount', type: 'number' },
+        { key: 'description', label: 'Description', type: 'text' },
       ] },
       { key: 'totalExpenses', label: 'Total Expense', type: 'derived', derivedFrom: 'recordsTotal', readOnly: true },
       { key: 'cashReturned', label: 'Cash Returned', type: 'number', placeholder: 'e.g. 2500.00', section: 'Cash Return' },
@@ -517,17 +544,41 @@ const baseDefinitions = [
       { key: 'transactionNo', label: 'Transaction Number', type: 'derived', derivedFrom: 'transactionNumber', readOnly: true },
       { key: 'loanType', label: 'Loan Type', type: 'select', required: true, options: ['Emergency Loan', 'Educational Loan', 'Salary Loan', 'Calamity Assistance', 'Medical Assistance'] },
       { key: 'principalAmount', label: 'Loan Amount', type: 'number', required: true, placeholder: 'e.g. 20000.00' },
-      { key: 'termMonths', label: 'Loan Terms (Months)', type: 'select', required: true, options: ['6', '12', '18', '24'] },
-      { key: 'purpose', label: 'Purpose', type: 'select', required: true, options: ['Medical', 'Education', 'Housing', 'Emergency', 'Others'] },
-      { ...reasonField, label: 'Employee Remarks', required: false },
+      { key: 'termMonths', label: 'Loan Terms (Months)', type: 'number', required: true, placeholder: 'e.g. 12' },
+      { key: 'purpose', label: 'Purpose', type: 'textarea', required: true, placeholder: 'Input loan purpose' },
+      { ...reasonField, label: 'Employee Remarks', required: true },
       attachmentsField,
-      { key: 'authorizeDeduction', label: 'I agree and authorize salary deduction for loan repayments.', type: 'checkbox', required: true },
-      { key: 'periodStartDate', label: 'Deduction Cutoff Start Date', type: 'date', section: 'Deduction' },
-      { key: 'periodEndDate', label: 'Deduction Cutoff End Date', type: 'date', section: 'Deduction' },
-      { key: 'monthlyDeduction', label: 'Deduction Amount', type: 'derived', derivedFrom: 'loanAmortization', readOnly: true, section: 'Deduction' },
-      { key: 'paymentMode', label: 'Payment Mode', type: 'select', section: 'Deduction', options: PAYMENT_MODES_SS, default: 'Semi-Monthly' },
-      { key: 'frequency', label: 'Frequency', type: 'select', section: 'Deduction', options: DEDUCTION_FREQUENCIES, default: 'Every Cutoff' },
+      { key: 'authorizeDeduction', label: 'I agree and authorize salary deduction for loan repayments.', type: 'checkbox', required: true, section: 'Authorize Deduction' },
+      { key: 'periodStartDate', label: 'Deduction Cutoff Start Date', type: 'date', required: true, section: 'Authorize Deduction' },
+      { key: 'periodEndDate', label: 'Deduction Cutoff End Date', type: 'date', required: true, section: 'Authorize Deduction' },
+      // Typed as in Atlas, filled in with the loan amount over the terms until someone changes it, so the schedule payroll reads is unchanged by default.
+      { key: 'monthlyDeduction', label: 'Deduction Amount', type: 'number', required: true, suggestFrom: 'loanAmortization', section: 'Authorize Deduction' },
+      { key: 'paymentMode', label: 'Payment Mode', type: 'select', required: true, section: 'Authorize Deduction', options: PAYMENT_MODES_SS, default: 'Semi-Monthly' },
+      { key: 'frequency', label: 'Frequency', type: 'checks', required: true, section: 'Authorize Deduction', options: DEDUCTION_FREQUENCY_CHECKS, default: ['First Payroll', 'Second Payroll'] },
     ],
+  },
+  {
+    key: 'loan-authority',
+    group: 'loans',
+    requestType: REQUEST_TYPES.COMPANY_LOAN,
+    listsDefinition: 'company-loan',
+    viewOnly: true,
+    title: 'Loan Authority to Deduct',
+    cardLabel: 'Loan Authority to Deduct',
+    viewTitle: 'View Loan Authority to Deduct',
+    icon: 'bank',
+    columns: [
+      { key: 'transactionNo', label: 'Transaction Number' },
+      { key: 'loanType', label: 'Loan Type' },
+      { key: 'principalAmount', label: 'Loan Amount', type: 'currency' },
+      { key: 'authorizeDeduction', label: 'Authority to Deduct', format: 'authority' },
+      { key: 'periodStartDate', label: 'Deduction Cutoff Start Date', type: 'date' },
+      { key: 'periodEndDate', label: 'Deduction Cutoff End Date', type: 'date' },
+      { key: 'monthlyDeduction', label: 'Deduction Amount', type: 'currency' },
+      { key: 'frequency', label: 'Frequency' },
+      { key: 'status', label: 'Status', type: 'status' },
+    ],
+    fields: [],
   },
   {
     key: 'government-loan',
@@ -569,9 +620,8 @@ const baseDefinitions = [
       { key: 'agency', label: 'Government Agency', type: 'select', required: true, options: ['SSS (Social Security System)', 'HDMF (Pag-IBIG Fund)'] },
       { key: 'loanProgram', label: 'Government Loan Type', type: 'select', required: true, options: ['Salary Loan', 'Calamity Loan', 'Multi-Purpose Loan (MPL)', 'Housing Loan Amortization'] },
       { key: 'loanAmount', label: 'Loan Amount', type: 'number', required: true, placeholder: 'e.g. 30000.00' },
-      { key: 'purpose', label: 'Loan Purpose', type: 'select', required: true, options: ['Medical', 'Education', 'Housing', 'Emergency', 'Others'] },
+      { key: 'purpose', label: 'Loan Purpose', type: 'text', required: true, placeholder: 'Input loan purpose' },
       { ...reasonField, label: 'Employee Remarks', required: false },
-      attachmentsField,
     ],
   },
   {
@@ -630,12 +680,12 @@ const baseDefinitions = [
       { key: 'purpose', label: 'Purpose', type: 'select', required: true, options: ['Bank / Loan Application', 'Visa Application', 'Employment Requirement', 'Others'] },
       { key: 'bankName', label: 'Bank Name', type: 'text', required: true, showWhen: { purpose: ['Bank / Loan Application'] } },
       { key: 'companyName', label: 'Company/Institution Name', type: 'text', required: true, showWhen: { purpose: ['Employment Requirement', 'Others'] } },
-      { key: 'addressedTo', label: 'Receipient Name', type: 'text', placeholder: 'e.g. To Whom It May Concern' },
-      { key: 'recipientAddress', label: 'Recipient Address', type: 'text' },
-      { key: 'visaCountry', label: 'Country for Visa Application', type: 'text', required: true, showWhen: { purpose: ['Visa Application'] } },
+      { key: 'addressedTo', label: 'Recipient Name', type: 'text', required: true, placeholder: 'e.g. To Whom It May Concern' },
+      { key: 'recipientAddress', label: 'Recipient Address', type: 'text', required: true },
+      { key: 'visaCountry', label: 'Country for Visa Application', type: 'select', required: true, options: ['Australia', 'Canada', 'China', 'Hong Kong', 'Japan', 'Singapore', 'South Korea', 'United Arab Emirates', 'United Kingdom', 'United States', 'Others'], showWhen: { purpose: ['Visa Application'] } },
       { key: 'otherDetails', label: 'Other Details', type: 'text', showWhen: { purpose: ['Others'] } },
       { key: 'withCompensation', label: 'With Salary Information?', type: 'radio', required: true, options: ['Yes', 'No'], default: 'No' },
-      { ...reasonField, label: 'Employee Remarks', required: false, placeholder: 'Input remarks' },
+      { ...reasonField, label: 'Employee Remarks', required: true, placeholder: 'Input remarks' },
     ],
   },
   {
@@ -691,10 +741,10 @@ const baseDefinitions = [
     fields: [
       { key: 'applicationDate', label: 'Application Date', type: 'date', readOnly: true },
       { key: 'reason', label: 'Reason for Resignation', type: 'select', required: true, options: ['Career Growth / Opportunity', 'Relocation / Overseas Employment', 'Personal / Family Reasons', 'Higher Education / Studies', 'Health / Medical Condition', 'Retirement', 'Termination', 'Others'] },
-      { key: 'specifyReason', label: 'Specify Reason', type: 'text', required: true, showWhen: { reason: ['Others'] } },
+      { key: 'specifyReason', label: 'Specify Reason', type: 'textarea', required: true, showWhen: { reason: ['Others'] } },
       { key: 'effectivityDate', label: 'Effectivity Date', type: 'date', required: true },
       { key: 'remarks', label: 'Employee Remarks', type: 'textarea', placeholder: 'Detail handover plan or reason for departure' },
-      { key: 'submissionType', label: 'Submission Type', type: 'radio', required: true, options: ['System-generated', 'Employee Submission'], default: 'Employee Submission' },
+      { key: 'submissionType', label: 'Submission Type', type: 'select', required: true, options: ['System-generated', 'Employee Submission'], default: 'Employee Submission' },
       { ...attachmentsField, label: 'Upload Resignation Letter', showWhen: { submissionType: ['Employee Submission'] } },
     ],
   },
@@ -720,7 +770,7 @@ export function applicationByRequestType(requestType) {
 }
 
 export function applicationsForGroup(groupKey) {
-  return applicationDefinitions.filter(definition => definition.group === groupKey);
+  return applicationDefinitions.filter(definition => definition.group === groupKey && !definition.retired);
 }
 
 export function groupByKey(key) {

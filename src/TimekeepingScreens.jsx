@@ -33,6 +33,13 @@ import {
   useTableState,
 } from './HRMKit.jsx';
 import { downloadFile } from './fileDownload.js';
+import { readScoped } from './atlasCore/AtlasTable.jsx';
+
+/** Geotagging is an access right set per employee in Access Right Configuration ▸ User Management (Atlas, 4 Nov 2026). */
+function geotaggingFor(user, fallback) {
+  const record = (readScoped('atlas-core-users-v1', []) || []).find(row => row.employee && row.employee === user?.name && row.geotagging);
+  return record ? record.geotagging === 'Enabled' : Boolean(fallback);
+}
 import { createHrmId, findEmployee, shiftById } from './hrmData.js';
 import { ShiftScheduleScreen } from './TimekeepingShiftSchedule.jsx';
 import { TimekeepingReportsScreen } from './TimekeepingReportsScreen.jsx';
@@ -151,7 +158,8 @@ function employeeColumns(employees) {
 
 function TimeInOutScreen({ data, setData, user, access, employees, teamEmployeeIds, onNotify }) {
   const [tab, setTab] = useState('my-logs');
-  const settings = data.timekeeping || {};
+  const stored = data.timekeeping || {};
+  const settings = { ...stored, geotagging: geotaggingFor(user, stored.geotagging) };
   const tabs = access.canApproveTeamRequests
     ? [{ key: 'my-logs', label: 'My Time Logs' }, { key: 'team-logs', label: 'Team Attendance Logs' }, { key: 'missing-logs', label: 'Missing Logs' }]
     : [];
@@ -293,15 +301,7 @@ function MyTimeLogsPanel({ data, setData, user, settings, onNotify }) {
               </div>
               <GhostButton onClick={() => onNotify(settings.pinnedLocation ? `Work location pinned to ${settings.pinnedLocation}.` : 'Enter a location to pin.', settings.pinnedLocation ? 'ok' : 'error')}>Set Location</GhostButton>
             </div>}
-        <label className="hrm-toggle" style={{ marginTop: 12 }}>
-          <input
-            type="checkbox"
-            checked={Boolean(settings.geotagging)}
-            onChange={event => setData(current => ({ ...current, timekeeping: { ...current.timekeeping, geotagging: event.target.checked } }))}
-          />
-          <span className="hrm-toggle-track"><span className="hrm-toggle-thumb" /></span>
-          <span>Geotagging</span>
-        </label>
+        <p className="page-description" style={{ marginTop: 12 }}>Geotagging is {settings.geotagging ? 'on' : 'off'} for you. It is set per employee in Access Right Configuration ▸ User Management.</p>
       </aside>
     </div>
 
@@ -1511,9 +1511,9 @@ function OvertimeScreen({ data, user, access, employees, teamEmployeeIds, onNoti
   }
 
   return <div className="hrm-workspace tk-screen">
-    <PageHeading title={showRoster ? 'Overtime Management' : selectedEmployee ? 'Employee Overtime Logs' : 'Overtime Summary'} />
+    <PageHeading title={showRoster ? 'Overtime Summary' : selectedEmployee ? 'Employee Overtime Logs' : 'Overtime Summary'} />
     {selectedEmployee && <>
-      <Breadcrumbs trail={[{ label: 'Overtime Management', onClick: () => setSelectedEmployeeId('') }, { label: 'Employee Overtime Logs' }]} />
+      <Breadcrumbs trail={[{ label: 'Overtime Summary', onClick: () => setSelectedEmployeeId('') }, { label: 'Employee Overtime Logs' }]} />
       <EmployeeBanner employee={selectedEmployee} />
     </>}
     <TkToolbar table={table} onFilter={() => setDrawerOpen(true)}>

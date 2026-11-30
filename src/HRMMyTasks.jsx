@@ -30,10 +30,10 @@ function seedTasks(ownerId) {
   const today = new Date();
   const at = (days, hours, minutes = 0) => { const date = new Date(today); date.setDate(date.getDate() + days); date.setHours(hours, minutes, 0, 0); return toLocalInput(date); };
   return [
-    { id: 'task-seed-1', ownerId, type: 'Task', description: 'Review pending leave applications', due: at(0, 17), repeat: false, completed: false },
-    { id: 'task-seed-2', ownerId, type: 'Event', description: 'Team stand-up', due: at(1, 9, 30), repeat: true, repeats: 'Weekly', repeatsEvery: 1, days: ['Mon', 'Wed', 'Fri'], endsOn: '', completed: false },
-    { id: 'task-seed-3', ownerId, type: 'Task', description: 'Submit time report for last week', due: at(-1, 12), repeat: false, completed: false },
-    { id: 'task-seed-4', ownerId, type: 'Task', description: 'Update emergency contact details', due: at(-3, 15), repeat: false, completed: true },
+    { id: 'task-seed-1', ownerId, type: 'Task', name: 'Review pending leave applications', description: 'Review pending leave applications', due: at(0, 17), repeat: false, completed: false },
+    { id: 'task-seed-2', ownerId, type: 'Event', name: 'Team stand-up', description: 'Team stand-up', due: at(1, 9, 30), repeat: true, repeats: 'Weekly', repeatsEvery: 1, days: ['Mon', 'Wed', 'Fri'], endsOn: '', completed: false },
+    { id: 'task-seed-3', ownerId, type: 'Task', name: 'Submit time report for last week', description: 'Submit time report for last week', due: at(-1, 12), repeat: false, completed: false },
+    { id: 'task-seed-4', ownerId, type: 'Task', name: 'Update emergency contact details', description: 'Update emergency contact details', due: at(-3, 15), repeat: false, completed: true },
   ];
 }
 
@@ -60,7 +60,7 @@ export function nextOccurrence(task) {
 
 function validate(draft) {
   const errors = {};
-  if (!draft.description?.trim()) errors.description = 'Task Description is required.';
+  if (!draft.name?.trim()) errors.name = 'Task Name is required.';
   if (!draft.due) errors.due = 'Due Date & Time is required.';
   if (draft.repeat) {
     if (!(Number(draft.repeatsEvery) >= 1)) errors.repeatsEvery = 'Repeats Every must be 1 or more.';
@@ -76,11 +76,14 @@ function TaskForm({ draft, setDraft, errors }) {
     <Field label="Type" required>
       <div className="hrm-radio-row">{TASK_TYPES.map(type => <label key={type}><input type="radio" name="taskType" checked={draft.type === type} onChange={() => set({ type })} /> {type}</label>)}</div>
     </Field>
-    <Field label="Task Description" required error={errors.description}>
-      <textarea value={draft.description} onChange={event => set({ description: event.target.value })} placeholder="Input task description" maxLength={300} />
+    <Field label="Task Name" required error={errors.name}>
+      <input value={draft.name || ''} onChange={event => set({ name: event.target.value })} placeholder="Input task name" maxLength={100} />
     </Field>
     <Field label="Due Date & Time" required error={errors.due}>
-      <input type="datetime-local" value={draft.due} onChange={event => set({ due: event.target.value })} />
+      <input type={draft.allDay ? 'date' : 'datetime-local'} value={draft.allDay ? String(draft.due || '').slice(0, 10) : draft.due} onChange={event => set({ due: draft.allDay ? `${event.target.value}T00:00` : event.target.value })} />
+    </Field>
+    <Field label="All Day Event">
+      <label className="hrm-agree"><input type="checkbox" checked={Boolean(draft.allDay)} onChange={event => set({ allDay: event.target.checked, due: event.target.checked && draft.due ? `${String(draft.due).slice(0, 10)}T00:00` : draft.due })} /> <span>All day</span></label>
     </Field>
     <Field label="Repeat">
       <div className="hrm-radio-row"><label><input type="radio" name="repeat" checked={!draft.repeat} onChange={() => set({ repeat: false })} /> No</label><label><input type="radio" name="repeat" checked={draft.repeat} onChange={() => set({ repeat: true })} /> Yes</label></div>
@@ -100,6 +103,9 @@ function TaskForm({ draft, setDraft, errors }) {
         <input type="date" value={draft.endsOn || ''} onChange={event => set({ endsOn: event.target.value })} />
       </Field>
     </>}
+    <Field label="Task Description">
+      <textarea value={draft.description || ''} onChange={event => set({ description: event.target.value })} placeholder="Input task description" maxLength={300} />
+    </Field>
   </div></div>;
 }
 
@@ -134,19 +140,19 @@ export function MyTasksWorkspace({ data, setData, user, onBack, onNotify }) {
     const problems = validate(editing);
     setErrors(problems);
     if (Object.keys(problems).length) return;
-    const record = { ...editing, description: editing.description.trim(), repeatsEvery: Number(editing.repeatsEvery) || 1, days: editing.repeats === 'Weekly' ? editing.days : [] };
+    const record = { ...editing, name: String(editing.name || '').trim(), description: String(editing.description || '').trim(), repeatsEvery: Number(editing.repeatsEvery) || 1, days: editing.repeats === 'Weekly' ? editing.days : [] };
     save(record.id ? allTasks.map(item => item.id === record.id ? record : item) : [...allTasks, { ...record, id: createHrmId('task'), ownerId, completed: false }]);
     setEditing(null);
     onNotify(record.id ? 'Task updated successfully!' : 'Task added successfully!');
   };
   const exportTasks = format => {
     if (format !== 'Excel') return onNotify('Tasks export to Excel only.', 'bad');
-    const header = ['Type', 'Task Description', 'Due Date & Time', 'Repeats', 'Status'];
-    const rows = visible.map(task => [task.type, task.description, dueLabel(task.due), task.repeat ? `${task.repeats} every ${task.repeatsEvery}${task.days?.length ? ` (${task.days.join(', ')})` : ''}` : 'No', task.completed ? 'Done' : isOverdue(task, now) ? 'Overdue' : 'To Do']);
+    const header = ['Type', 'Task Name', 'Task Description', 'Due Date & Time', 'Repeats', 'Status'];
+    const rows = visible.map(task => [task.type, task.name || task.description, task.description, dueLabel(task.due), task.repeat ? `${task.repeats} every ${task.repeatsEvery}${task.days?.length ? ` (${task.days.join(', ')})` : ''}` : 'No', task.completed ? 'Done' : isOverdue(task, now) ? 'Overdue' : 'To Do']);
     downloadFile('my-tasks.csv', [header, ...rows].map(row => row.map(cell => `"${String(cell).replace(/"/g, '""')}"`).join(',')).join('\n'), 'text/csv');
     onNotify(`${rows.length} task(s) exported.`);
   };
-  const blank = () => { setErrors({}); setEditing({ type: 'Task', description: '', due: toLocalInput(new Date(Date.now() + 3600000)), repeat: false, repeats: 'Daily', repeatsEvery: 1, days: [], endsOn: '' }); };
+  const blank = () => { setErrors({}); setEditing({ type: 'Task', name: '', allDay: false, description: '', due: toLocalInput(new Date(Date.now() + 3600000)), repeat: false, repeats: 'Daily', repeatsEvery: 1, days: [], endsOn: '' }); };
 
   return <div className="hrm-workspace">
     <PageHeading title="Tasks of the Day" eyebrow="My Tasks" onBack={onBack} actions={<div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -162,7 +168,7 @@ export function MyTasksWorkspace({ data, setData, user, onBack, onNotify }) {
           return <li key={task.id} className={task.completed ? 'done' : overdue ? 'overdue' : ''}>
             <button type="button" className="hrm-task-check" aria-label={task.completed ? 'Mark as not done' : 'Mark as done'} onClick={() => toggle(task)}>{task.completed ? <CheckCircle size={22} weight="fill" color="#16a34a" /> : <Circle size={22} />}</button>
             <button type="button" className="hrm-task-body" onClick={() => setViewing(task)}>
-              <strong>{task.description}</strong>
+              <strong>{task.name || task.description}</strong>
               <small>{task.type} · Due {dueLabel(task.due)}{task.repeat ? ` · Repeats ${task.repeats.toLowerCase()}` : ''}{overdue ? ' · Overdue' : ''}</small>
             </button>
             {!task.completed && <div className="row-actions always">
@@ -178,14 +184,16 @@ export function MyTasksWorkspace({ data, setData, user, onBack, onNotify }) {
     {viewing && <Modal title="View Task" onClose={() => setViewing(null)} footer={<GhostButton onClick={() => setViewing(null)}>Close</GhostButton>}>
       <dl className="hrm-detail-list">
         <dt>Type</dt><dd>{viewing.type}</dd>
-        <dt>Task Description</dt><dd>{viewing.description}</dd>
+        <dt>Task Name</dt><dd>{viewing.name || viewing.description}</dd>
+        <dt>All Day Event</dt><dd>{viewing.allDay ? 'Yes' : 'No'}</dd>
+        <dt>Task Description</dt><dd>{viewing.description || '—'}</dd>
         <dt>Due Date & Time</dt><dd>{dueLabel(viewing.due)}</dd>
         <dt>Repeat</dt><dd>{viewing.repeat ? `${viewing.repeats}, every ${viewing.repeatsEvery}${viewing.days?.length ? ` on ${viewing.days.join(', ')}` : ''}${viewing.endsOn ? `, until ${viewing.endsOn}` : ''}` : 'No'}</dd>
         <dt>Status</dt><dd>{viewing.completed ? 'Done' : isOverdue(viewing, now) ? 'Overdue' : 'To Do'}</dd>
       </dl>
     </Modal>}
     {deleting && <Modal title="Delete Task" onClose={() => setDeleting(null)} footer={<><GhostButton onClick={() => setDeleting(null)}>Cancel</GhostButton><button type="button" className="hrm-btn danger" onClick={() => { save(allTasks.filter(item => item.id !== deleting.id)); setDeleting(null); onNotify('Task deleted.'); }}>Delete</button></>}>
-      <p>Delete “{deleting.description}”? This cannot be undone.</p>
+      <p>Delete “{deleting.name || deleting.description}”? This cannot be undone.</p>
     </Modal>}
   </div>;
 }
