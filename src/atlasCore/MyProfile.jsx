@@ -49,7 +49,7 @@ function SecurityTab({ notify, companyId }) {
     {state.enabled
       ? <><p>Your authenticator app is set up (since {state.enabledOn}).</p><div className="module-save-row"><button type="button" className="button secondary" onClick={remove}>Remove</button></div></>
       : <>
-        <p className="page-description">Add this setup key to Google or Microsoft Authenticator, then enter the 6-digit code the app shows:<strong>{SECRET}</strong></p>
+        <p className="page-description">Add this setup key to Google or Microsoft Authenticator, then enter the 6-digit code the app shows: <strong>{SECRET}</strong></p>
         <div className="canonical-form-grid"><label><span>Enter Authenticator Code:</span><input value={code} inputMode="numeric" maxLength={6} placeholder="6-digit code" onChange={event => setCode(event.target.value)} /></label></div>
         <div className="module-save-row"><button type="button" className="button primary" onClick={verify}>Verify</button></div>
       </>}

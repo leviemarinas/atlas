@@ -4077,3 +4077,23 @@ fieldset.field-switch.off input:not([type="checkbox"]):not([type="radio"]), fiel
 .company-rule-row select, .company-rule-number input { max-width: 260px; }
 .company-rule-number { display: inline-flex; align-items: center; gap: 6px; }
 .company-rule-switch span { white-space: pre-line; }
+
+/* UI alignment pass, 30 Nov 2026 */
+/* HRM and Timekeeping shell: the one column of the main area fits the window, so the top bar and the page no longer run past the right edge. */
+.hrm-main { grid-template-columns: minmax(0, 1fr); }
+/* Company Rules › Theme Color: the colour swatch was squeezed to a sliver by the input padding. */
+.atlas-color-chip input[type="color"] { width: 34px; height: 30px; padding: 2px; border: 1px solid var(--line); border-radius: 4px; background: #fff; cursor: pointer; }
+/* Employee Record and other profile forms: when one label wraps to two lines, every input in that row still lines up. */
+.profile-field-grid { align-items: end; }
+/* Settings cards (Session Timeout, Employee Carry-Over, My Profile › Security): sub-headings sized under the card title, with room around the notes. */
+.atlas-settings-card > h3, .atlas-ci-progress > h3 { margin: 20px 0 8px; color: #342d39; font-size: 13.5px; font-weight: 700; line-height: 1.35; }
+.atlas-settings-card > .page-description { margin: 0 0 14px; }
+.atlas-settings-card > ul.page-description { padding-left: 18px; }
+/* Tables built on the Atlas table (Overtime Configuration, My Profile, Company Information lists): "Display [10] items" on one line, like the other tables. */
+.atlas-table-block .pagination > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+#root .atlas-table-block .pagination > span > select { display: inline-block; width: auto; min-width: 58px; height: 30px; min-height: 0; margin: 0; padding: 0 22px 0 8px; }
+/* Row links in settings cards (Employee Carry-Over categories, Security, Upload KYC Documents): text sized like the card, not the browser default. */
+.atlas-link-row { color: #342d39; font-size: 13px; font-weight: 600; }
+.atlas-link-row small { color: var(--muted); font-size: 11.5px; font-weight: 400; }
+/* Top bar: the Scenarios button keeps its size at narrower widths instead of being squeezed to a sliver by the role switch. */
+.topbar .scenario-launcher { flex: none; }
