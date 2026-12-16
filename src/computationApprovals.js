@@ -34,10 +34,17 @@ const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 /** "Maria Santos (P&A SuperAdmin)" → "Maria Santos". */
 export const personOf = actor => String(actor || '').replace(/\s*\(.*\)\s*$/, '').trim();
 
+/**
+ * 11 Dec 2026: P&A said no approval is done on the Computational Basis. A change any P&A maker (P&A Admin or
+ * SuperAdmin) makes is published as soon as it is made; the request is still written, already decided, so the
+ * version history and audit trail keep who changed what. Set this back to true to restore maker-checker.
+ */
+export const FORMULA_APPROVAL_REQUIRED = false;
+
 export const canMake = role => MAKER_ROLES.includes(role);
 export const canApprove = role => APPROVER_ROLES.includes(role);
-/** A SuperAdmin's own change needs no second person: it is published as soon as it is made. */
-export const publishesDirectly = role => APPROVER_ROLES.includes(role);
+/** Published as soon as it is made: every P&A maker without approval, else only a SuperAdmin's own change. */
+export const publishesDirectly = role => (FORMULA_APPROVAL_REQUIRED ? APPROVER_ROLES.includes(role) : canMake(role));
 
 export function readRequests() {
   try { return JSON.parse(globalThis.localStorage?.getItem(APPROVALS_KEY) || '[]'); } catch { return []; }
@@ -90,8 +97,9 @@ export function submitRequest(list, change, { role, actor, now = stamp() } = {})
 export function checkDecision(request, { role, actor, own = false } = {}) {
   if (!request) return { ok: false, reason: 'That change no longer exists.' };
   if (!isOpen(request)) return { ok: false, reason: `This change was already ${request.status.toLowerCase()}.` };
-  if (!canApprove(role)) return { ok: false, reason: 'Only a P&A SuperAdmin can approve or reject a formula change.' };
-  const ownSuperAdminChange = own && request.madeByRole === 'pa_superadmin';
+  const ownDirect = own && !FORMULA_APPROVAL_REQUIRED && canMake(role);
+  if (!canApprove(role) && !ownDirect) return { ok: false, reason: 'Only a P&A SuperAdmin can approve or reject a formula change.' };
+  const ownSuperAdminChange = own && (request.madeByRole === 'pa_superadmin' || ownDirect);
   if (!ownSuperAdminChange && personOf(actor) && personOf(actor) === personOf(request.madeBy)) return { ok: false, reason: 'You made this change, so someone else has to approve it.' };
   return { ok: true };
 }

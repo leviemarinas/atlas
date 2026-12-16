@@ -31,7 +31,9 @@ test('a P&A SuperAdmin is above a P&A Admin: both make changes, only the SuperAd
   assert.equal(canMake('pa_admin'), true);
   assert.equal(canMake('pa_superadmin'), true, 'the SuperAdmin can do everything an Admin can');
   assert.equal(publishesDirectly('pa_superadmin'), true);
-  assert.equal(publishesDirectly('pa_admin'), false);
+  // 11 Dec 2026: no approval on the Computational Basis (P&A), so an Admin's change is published at once too.
+  assert.equal(publishesDirectly('pa_admin'), true);
+  assert.equal(publishesDirectly('client_admin'), false);
   assert.equal(canMake('client_admin'), false);
   assert.equal(canMake('employee'), false);
   assert.equal(canApprove('pa_superadmin'), true);
@@ -152,7 +154,9 @@ test('a SuperAdmin approves their own change, and nobody else can approve their 
   const outcome = decideRequest(list, request.id, 'approve', { ...APPROVER, own: true });
   assert.equal(outcome.ok, true);
   assert.equal(outcome.request.status, 'Approved');
-  // An Admin's change is never approved by the Admin who made it, whatever the flag says.
+  // 11 Dec 2026: with no approval required, an Admin's own change is published as it is made (own: true),
+  // but an Admin still cannot decide somebody's change from the queue.
   const adminChange = submitRequest([], versionChange(), MAKER);
-  assert.equal(decideRequest(adminChange.list, adminChange.request.id, 'approve', { role: 'pa_admin', actor: MAKER.actor, own: true }).ok, false);
+  assert.equal(decideRequest(adminChange.list, adminChange.request.id, 'approve', { role: 'pa_admin', actor: MAKER.actor, own: true }).ok, true);
+  assert.equal(checkDecision(adminChange.request, { role: 'pa_admin', actor: 'Someone Else (P&A Admin)' }).ok, false);
 });

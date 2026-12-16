@@ -206,7 +206,7 @@ function AuthorityToDeductPanel({ loan, setData, onNotify }) {
 
   return <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, padding: '18px 20px', marginBottom: 20 }}>
     <h3 style={{ fontSize: 14, fontWeight: 600, margin: '0 0 14px' }}>Authority to Deduct</h3>
-    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16, alignItems: 'end' }}>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16, alignItems: 'start' }}>
       <div><small className="muted" style={{ fontSize: 11 }}>Date Advised</small><div style={{ fontWeight: 600, fontSize: 13, marginTop: 2 }}>{formatDate(authority.advisedOn) || '-'}</div></div>
       <div><small className="muted" style={{ fontSize: 11 }}>Payroll Cut-off for Deduction</small><div style={{ fontWeight: 600, fontSize: 13, marginTop: 2 }}>{loan.frequency} · {loan.paymentMode}</div></div>
       <div><small className="muted" style={{ fontSize: 11 }}>Total Authorised</small><div style={{ fontWeight: 600, fontSize: 13, marginTop: 2 }}>₱ {totalScheduled.toLocaleString('en-US', { minimumFractionDigits: 2 })}</div></div>

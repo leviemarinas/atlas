@@ -1,3 +1,4 @@
+import { asPolicyCode, withPolicyCodes } from './policyCodes.js';
 import { useEffect, useMemo, useState } from 'react';
 import { useRef } from 'react';
 import {
@@ -28,7 +29,6 @@ import {
   BASE_OPTIONS, baseAmount, EngineAccess, EngineScope, EngineSwitch, FieldHelp, FieldLabel, money, number, NumberField, OpenForTesting, PolicySaveBar, Toggle,
 } from './PolicyFields';
 import { clientEditViolations, diffPolicySection, engineAccessFor } from './policyEngineAccess';
-import { bonusHierarchyNames, bonusOrderFor } from './bonusHierarchy';
 import { useRole } from './RoleContext';
 import { describeAssignment, normalizeAssignment, seedAssignment, ApplicabilityPanel } from './PolicyApplicability';
 import { DeferredRecoveryPanel, seedRecovery } from './DeferredDeductions';
@@ -70,7 +70,7 @@ const baseSeedPolicyCodes = [
   { code: 'BAS-004', name: 'Effective-Dated Pay Adjustment', category: 'Pay and Earnings', subcategory: 'Pay Rate Adjustments', engine: 'Earnings', description: 'Prorates effective-dated salary changes inside a payroll cutoff.', status: 'Active' },
   { code: 'ERN-004', name: 'Variable Allowance Adjustment', category: 'Pay and Earnings', subcategory: 'Variable Allowances', engine: 'Earnings', description: 'Adjusts allowances using approved days or hours worked.', status: 'Active' },
   { code: 'BON-003', name: 'Annual Bonus Threshold', category: 'Pay and Earnings', subcategory: '13th Month Pay and Bonuses', engine: 'Bonus', description: 'Applies the shared annual non-taxable bonus ceiling to current and YTD values.', status: 'Active' },
-  { code: 'BON-004', name: 'Bonus Priority Allocation', category: 'Pay and Earnings', subcategory: '13th Month Pay and Bonuses', engine: 'Bonus', description: 'Allocates remaining non-taxable ceiling by configured bonus priority.', status: 'Active' },
+  { code: 'BON-004', name: 'Bonus Priority Allocation', category: 'Pay and Earnings', subcategory: '13th Month Pay and Bonuses', engine: 'Bonus', description: 'Allocates the remaining non-taxable ceiling oldest bonus first, or in the order set on the payroll transaction.', status: 'Active' },
   { code: 'DMN-001', name: 'De Minimis Ceiling', category: 'Pay and Earnings', subcategory: 'De Minimis Benefits', engine: 'Earnings', description: 'Limits each benefit to its effective de minimis ceiling.', status: 'Active' },
   { code: 'RCL-001', name: 'Earning Reclassification', category: 'Pay and Earnings', subcategory: 'Earning Reclassification', engine: 'Earnings', description: 'Moves YTD earning values between taxable and non-taxable codes.', status: 'Active' },
   { code: 'GUP-001', name: 'Guaranteed Net Gross-Up', category: 'Pay and Earnings', subcategory: 'Gross Up', engine: 'Tax', description: 'Iterates gross and withholding tax until the required net is reached.', status: 'Active' },
@@ -127,7 +127,8 @@ const supplementalPolicyCodes = [
   engine: getPolicyLinkage({ category, subcategory }).engine,
 }));
 
-const seedPolicyCodes = [...baseSeedPolicyCodes, ...supplementalPolicyCodes];
+// Every policy-engine code carries PE- so it is never read as the formula of the same number.
+const seedPolicyCodes = [...baseSeedPolicyCodes, ...supplementalPolicyCodes].map(withPolicyCodes);
 
 function currentEngineParameterValues(item, companyId = readActiveCompanyId()) {
   const policies = readPolicies(companyId);
@@ -167,7 +168,8 @@ function currentEngineParameterValues(item, companyId = readActiveCompanyId()) {
 
 export function readPolicyCodes(companyId = readActiveCompanyId()) {
   try {
-    const saved = readCompanyValue(CODE_STORAGE_KEY, companyId);
+    const stored = readCompanyValue(CODE_STORAGE_KEY, companyId);
+    const saved = Array.isArray(stored) ? stored.map(withPolicyCodes) : stored;
     const seeds = seedPolicyCodes.map(item => ({ ...hydratePolicyCode({ ...item, isBuiltIn: true }), isBuiltIn: true, parameterValues: currentEngineParameterValues(item, companyId) }));
     if (!Array.isArray(saved)) return seeds;
     return [...seeds, ...saved.filter(item => !seedPolicyCodes.some(seed => seed.code === item.code)).map(item => ({ ...hydratePolicyCode(item), isBuiltIn: false }))];
@@ -190,12 +192,8 @@ export function deletePolicyCode(code, companyId = readActiveCompanyId()) {
 /** Reference table that owns the deduction and loan adjustment order (BRD row 47). */
 export const HIERARCHY_REFERENCE_CODE = 'REF-011';
 
+// 11 Dec 2026: the Bonus engine was removed (its only setting was the Bonus Hierarchy, also removed).
 const seedPolicies = {
-  bonus: {
-    enabled: true,
-    assignment: seedAssignment(),
-    hierarchy: 'Standard',
-  },
   takeHome: {
     enabled: true,
     assignment: seedAssignment(),
@@ -643,34 +641,6 @@ const GROSS_UP_FORMULA = {
   'Expanded Tax': 'gross − expanded tax at the approved rate = target net',
 };
 
-/**
- * Bonus Priority Allocation (BON-004): which Bonus Hierarchy a payroll uses to hand out the
- * non-taxable Bonus Threshold. The hierarchies and their ranked bonuses are kept in the Reference Tables;
- * the policy only chooses one, and a payroll transaction may choose another for that transaction.
- */
-function BonusEngine({ policy, setPolicy, onSave }) {
-  const names = bonusHierarchyNames();
-  // A choice that is gone or inactive falls to Standard, which a company always has.
-  const chosen = names.includes(policy.hierarchy) ? policy.hierarchy : (names.includes('Standard') ? 'Standard' : names[0] || '');
-  const order = bonusOrderFor(chosen);
-  const update = (key, value) => setPolicy(previous => ({ ...previous, [key]: value }));
-  return <div className="policy-engine-grid bonus-engine">
-    <section className="policy-config-card">
-      <header><span><Calculator weight="duotone" /></span><div><h2>Bonus Priority Allocation</h2><p>Chooses the Bonus Hierarchy that decides which bonus uses the non-taxable Bonus Threshold first. A bonus that is not in the hierarchy is paid after the ranked ones.</p></div></header>
-      <div className="policy-form-grid">
-        <FieldLabel className="wide" label="Bonus Hierarchy" helpKey="hierarchy"><select value={chosen} onChange={event => update('hierarchy', event.target.value)}>{names.map(option => <option key={option}>{option}</option>)}</select><small className="field-hint">Used by every payroll transaction unless the transaction chooses another one.</small></FieldLabel>
-      </div>
-      <div className="hierarchy-preview" style={{ margin: '4px 0 14px' }}>
-        <strong>{chosen ? `Order in ${chosen}` : 'Order (oldest first)'}</strong>
-        {!chosen && <p className="approver-problem" role="alert">No Bonus Hierarchy is in effect, so bonuses use the Bonus Threshold oldest first. Add or activate one in Services Information › Payroll › Bonus Hierarchy.</p>}
-        {order.length ? <ol style={{ margin: '6px 0 10px 20px', fontSize: '0.9rem' }}>{order.map(name => <li key={name}>{name}</li>)}</ol> : <p>No bonuses are ranked in this hierarchy yet.</p>}
-        <small>Add hierarchies and rank their bonuses in Core › Company Configuration › Services Information › Payroll › Bonus Hierarchy. The order can be changed at any time; a payroll transaction does not lock it.</small>
-      </div>
-      <PolicySaveBar label="Save bonus policy" onSave={reason => onSave({ hierarchy: chosen }, reason)} />
-    </section>
-  </div>;
-}
-
 function GrossUpEngine({ policy: saved, setPolicy, onSave }) {
   const policy = useMemo(() => normalizeGrossUpPolicy(saved), [saved]);
   const result = useMemo(() => grossUpResult(saved), [saved]);
@@ -792,11 +762,10 @@ function GovernanceFlow() {
  * routing rule behind.
  */
 export const policyEngines = [
-  { key: 'take-home', section: 'takeHome', label: 'Take-Home Pay', code: 'THP-001' },
-  { key: 'retirement', section: 'retirement', label: 'Retirement Pay', code: 'RET-001' },
-  { key: 'final-pay', section: 'finalPay', label: 'Final Pay', code: 'FIN-001' },
-  { key: 'gross-up', section: 'grossUp', label: 'Gross Up', code: 'GUP-001' },
-  { key: 'bonus', section: 'bonus', label: 'Bonus', code: 'BON-004' },
+  { key: 'take-home', section: 'takeHome', label: 'Take-Home Pay', code: 'PE-THP-001' },
+  { key: 'retirement', section: 'retirement', label: 'Retirement Pay', code: 'PE-RET-001' },
+  { key: 'final-pay', section: 'finalPay', label: 'Final Pay', code: 'PE-FIN-001' },
+  { key: 'gross-up', section: 'grossUp', label: 'Gross Up', code: 'PE-GUP-001' },
 ];
 
 const policyEngineTabForCode = item =>
@@ -853,7 +822,7 @@ function PolicyCodeLibrary({ codes, canManage = false, onCreate, onDelete, onOpe
   };
   const submit = event => {
     event.preventDefault();
-    const normalized = draft.code.trim().toUpperCase();
+    const normalized = asPolicyCode(draft.code);
     const template = templateCodes.find(item => item.code === draft.templateCode);
     if (!template) return setError('Choose an existing policy-engine template before creating a code.');
     if (codes.some(item => item.code === normalized && item.code !== editingCode)) return setError('That code already exists. Use a unique policy-engine code.');
@@ -920,7 +889,7 @@ function PolicyCodeLibrary({ codes, canManage = false, onCreate, onDelete, onOpe
         <header><div><small>Policy engine library</small><h2>{editingCode ? `Edit ${editingCode}` : 'Create policy code'}</h2></div><button className="icon-button" onClick={() => setOpen(false)} aria-label="Close"><X /></button></header>
         <form onSubmit={submit}>
           <div className="policy-code-form">
-            <label>Code<span className="required">*</span><input value={draft.code} onChange={event => update('code', event.target.value.toUpperCase())} placeholder="e.g. THP-003" required readOnly={Boolean(editingCode)} /></label>
+            <label>Code<span className="required">*</span><input value={draft.code} onChange={event => update('code', event.target.value.toUpperCase())} placeholder="e.g. PE-THP-003" required readOnly={Boolean(editingCode)} /></label>
             <label>Name<span className="required">*</span><input value={draft.name} onChange={event => update('name', event.target.value)} placeholder="Clear policy code name" required /></label>
             <label className="wide">Existing policy template<span className="required">*</span><select disabled={Boolean(editingCode)} value={draft.templateCode} onChange={event => selectTemplate(event.target.value)} required><option value="">Choose an existing governed code</option>{Object.entries(codeSubcategories).map(([group, subcategories]) => <optgroup key={group} label={group}>{templateCodes.filter(item => subcategories.includes(item.subcategory)).map(item => <option key={item.code} value={item.code}>{item.code} - {item.name} ({item.subcategory})</option>)}</optgroup>)}</select><small className="policy-template-help">Start from a standard code. Atlas copies the complete approved sub-category schema; only the configured values can vary.</small></label>
             <div className="policy-template-meta wide"><span><small>Category</small><strong>{draft.category}</strong></span><span><small>Sub-category</small><strong>{draft.subcategory}</strong></span><span><small>Policy engine</small><strong>{draft.engine}</strong></span><span><small>Template</small><strong>{draft.templateCode || 'Not selected'}</strong></span></div>
@@ -1106,18 +1075,13 @@ export function PolicyComputations({ companyId = readActiveCompanyId(), notify, 
       retirementPolicy={policies.retirement}
       onSave={(result, reason) => savePolicy('finalPay', 'Final Pay policy', `${describeAssignment(policies.finalPay.assignment)} · ${result.separation.applied.reason} → ${result.separation.applied.formula} · net ${money(result.netFinalPay)} · retirement pay ${policies.finalPay.components['Retirement pay'] ? 'included' : 'excluded'}`, reason)}
       /></EngineAccess.Provider>}
-      {tab === 'bonus' && <EngineAccess.Provider value={accessFor('bonus')}><BonusEngine
-      policy={policies.bonus}
-      setPolicy={setSection('bonus')}
-      onSave={(result, reason) => savePolicy('bonus', 'Bonus policy', `Bonus Hierarchy ${policies.bonus.hierarchy}`, reason)}
-      /></EngineAccess.Provider>}
       </EngineScope.Provider>
       <EngineVersionHistory label={activeEngine?.label} history={engineHistory(versions, ENGINE_SECTIONS[tab])} onActivate={(item, date) => activateVersion(ENGINE_SECTIONS[tab], item, date)} onLoad={item => loadVersion(ENGINE_SECTIONS[tab], item)} />
     </div>
   </section>;
 }
 
-const ENGINE_SECTIONS = { 'take-home': 'takeHome', retirement: 'retirement', 'gross-up': 'grossUp', 'final-pay': 'finalPay', bonus: 'bonus' };
+const ENGINE_SECTIONS = { 'take-home': 'takeHome', retirement: 'retirement', 'gross-up': 'grossUp', 'final-pay': 'finalPay' };
 
 /** How the next Save is recorded: active from a date (a future date schedules it) or a draft. */
 function EngineVersionBar({ saveMode, onChange }) {

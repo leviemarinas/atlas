@@ -132,9 +132,9 @@ export function deMinimisCeilings(asOf) {
 
 /**
  * Splits a De Minimis benefit against its configured ceiling and the amount of
- * that ceiling already used year to date (§10.2). The excess is reclassified as
- * taxable unless the benefit is configured otherwise.
+ * that ceiling already used in its period (§10.2). The excess is always taxable.
+ * `options` gives the minimum wage and days for a % of Minimum Wage or Per Day ceiling.
  */
-export function deMinimisSplit(benefitName, amount, usedToDate = 0, asOf) {
-  return splitDeMinimis(effectiveVersion('deMinimis', asOf), benefitName, amount, usedToDate);
+export function deMinimisSplit(benefitName, amount, usedToDate = 0, asOf, options = {}) {
+  return splitDeMinimis(effectiveVersion('deMinimis', asOf), benefitName, amount, usedToDate, options);
 }

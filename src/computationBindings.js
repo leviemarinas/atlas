@@ -72,6 +72,8 @@ export const ENGINE_SUPPLIED_FIELDS = Object.freeze([
   'work_hours',
   'ecola_amount',
   'days_worked',
+  // Approved SSS maternity claim days that fall in the cut-off (3 Dec 2026).
+  'maternity_days',
   'absent_days',
   'late_minutes',
   'undertime_minutes',
@@ -94,6 +96,33 @@ export const ENGINE_SUPPLIED_FIELDS = Object.freeze([
   'statutory_deductions',
   'taxable_income',
   'withholding_tax',
+  // Supplied by the payroll transaction from the module that owns them (3 Dec 2026): Overtime Configuration, the
+  // Retirement Pay policy, the Bonus Threshold and the expanded tax step.
+  'bonus_tax_ceiling',
+  'ewt_rate',
+  'retirement_days_per_year',
+  // Also supplied by the payroll transaction from 2 Dec 2026: values a payroll step works out, or reads from the
+  // Employee Masterfile, statutory tables and policy engines, shared once that step has run.
+  'take_home_base',
+  'minimum_take_home_rate',
+  'sss_ceiling',
+  'sss_rate',
+  'philhealth_ceiling',
+  'philhealth_rate',
+  'hdmf_ceiling',
+  'hdmf_rate',
+  'tax_rate',
+  'tax_offset',
+  'target_net_pay',
+  'forecasted_annual_income',
+  'previous_employer_taxable',
+  'previous_employer_tax_withheld',
+  'de_minimis_ceiling',
+  'other_deductions',
+  'loan_amortizations',
+  'old_daily_rate',
+  'new_daily_rate',
+  'working_days',
 ]);
 
 const engineSupplied = new Set(ENGINE_SUPPLIED_FIELDS);
@@ -262,8 +291,15 @@ export function boundDependencies(computationCode, library = []) {
  * against an `amount` field — and falls back to a fixed zero, which the
  * validator then refuses to publish until somebody sets it.
  */
-export function defaultBindingForToken(token, configFields = []) {
+export function defaultBindingForToken(token, configFields = [], variables = []) {
   if (isEngineSupplied(token)) return { kind: 'runtime' };
+  // A P&A variable whose number comes from "The pay item it is used on" reads the chosen field of the pay item the
+  // formula is mapped to (16 Dec 2026). A pay item without that field gets the variable's Default.
+  const own = variables.find(item => item.code === token && item.sourceKind === 'payItem');
+  if (own) {
+    if (own.payItemField && (!configFields.length || configFields.some(field => field.key === own.payItemField))) return { kind: 'config', field: own.payItemField, fromVariable: true };
+    return { kind: 'fixed', value: own.defaultValue ?? '', fromVariable: true };
+  }
   const candidates = configFields.map(field => field.key);
   const direct = candidates.find(key => key === token);
   if (direct) return { kind: 'config', field: direct };
@@ -283,10 +319,15 @@ export function defaultBindingForToken(token, configFields = []) {
  * switch `ERN-005` for a formula that shares most of its inputs without
  * re-binding the ones that did not change.
  */
-export function normalizeBindings(record = {}, library = [], configFields = []) {
+export function normalizeBindings(record = {}, library = [], configFields = [], variables = storedVariables()) {
   const tokens = bindableTokens(record.computationCode, library);
   const stored = record.computationBindings && typeof record.computationBindings === 'object' ? record.computationBindings : {};
-  return Object.fromEntries(tokens.map(token => [token, stored[token] || defaultBindingForToken(token, configFields)]));
+  return Object.fromEntries(tokens.map(token => [token, stored[token] || defaultBindingForToken(token, configFields, variables)]));
+}
+
+/** The variables P&A added (Computational Basis › Variables), read from storage; payroll passes its own list instead. */
+function storedVariables() {
+  try { const saved = JSON.parse(globalThis.localStorage?.getItem('atlas-formula-variables-v1') || '[]'); return Array.isArray(saved) ? saved : []; } catch { return []; }
 }
 
 /* ------------------------------------------------------ effective values */
@@ -333,8 +374,8 @@ export function withFixedValueChange(binding = {}, { value, effectiveDate = '' }
  * `asOf` is the payout date: a fixed value a client changed from a later date
  * does not reach a payroll paid before it.
  */
-export function resolveBindingValues({ record = {}, library = [], runtime = {}, references = [], configFields = [], asOf = '' } = {}) {
-  const bindings = normalizeBindings(record, library, configFields);
+export function resolveBindingValues({ record = {}, library = [], runtime = {}, references = [], configFields = [], asOf = '', variables } = {}) {
+  const bindings = normalizeBindings(record, library, configFields, variables || storedVariables());
   // The engine has no field catalogue to hand, so an unlabelled key still reads
   // as the field it names rather than as `undefined`.
   const labelOf = key => configFields.find(field => field.key === key)?.label || String(key);
@@ -358,6 +399,10 @@ export function resolveBindingValues({ record = {}, library = [], runtime = {}, 
         return { ...base, value: 0, resolved: false, source: 'This configuration', problem: `No configuration field is chosen for ${token} yet.` };
       }
       const value = numericFromText(record[binding.field]);
+      const own = binding.fromVariable ? (variables || storedVariables()).find(item => item.code === token) : null;
+      if (value === null && own && numericFromText(own.defaultValue) !== null) {
+        return { ...base, value: numericFromText(own.defaultValue), resolved: true, source: `${labelOf(binding.field)} is empty on ${record.name || 'this pay item'}, so the variable's Default was used`, problem: '' };
+      }
       return {
         ...base,
         value: value ?? 0,
@@ -446,7 +491,7 @@ export function parameterValueProblems({ record = {}, library = [], configFields
  * optional: a configuration with no `computationCode` behaves exactly as it did
  * before this module existed, and the engine falls back to its own arithmetic.
  */
-export function evaluateBinding({ record = {}, library = [], runtime = {}, references = [], configFields = [], asOf = '' } = {}) {
+export function evaluateBinding({ record = {}, library = [], runtime = {}, references = [], configFields = [], asOf = '', variables } = {}) {
   const code = String(record.computationCode || '').trim().toUpperCase();
   if (!code) return null;
   const computation = computationByCode(code, library);
@@ -461,7 +506,7 @@ export function evaluateBinding({ record = {}, library = [], runtime = {}, refer
       entries: [],
     };
   }
-  const { entries, values } = resolveBindingValues({ record, library, runtime, references, configFields, asOf });
+  const { entries, values } = resolveBindingValues({ record, library, runtime, references, configFields, asOf, variables });
   const blocked = entries.filter(entry => !entry.resolved);
   if (blocked.length) {
     return { code, amount: null, resolved: false, problem: blocked[0].problem, entries, computation };

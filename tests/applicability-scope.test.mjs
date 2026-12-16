@@ -141,14 +141,13 @@ test('a loan schedule answers to no applicability', () => {
 
 /* ------------------------------------- the redundancy that was removed */
 
-test('the pipeline assignment no longer carries a scope of its own', async () => {
+test('Computational Basis has no pipeline assignments: unmapped computations use the built-in payroll treatment', async () => {
   const source = await import('node:fs').then(fs => fs.promises.readFile(new URL('../src/ComputationalBasis.jsx', import.meta.url), 'utf8'));
-  // Employee group and frequency belong to the configuration and the register;
-  // an assignment that also declared them was a second answer nothing read.
-  assert.equal(/employeeGroup/.test(source), false, 'assignments must not re-declare employee group');
-  assert.equal(/item\.frequency/.test(source), false, 'assignments must not re-declare frequency');
-  // Only the four computations that own no configuration record remain.
-  assert.match(source, /PIPELINE_ASSIGNMENT_TYPES = \['Government deduction', 'Tax computation', 'Take-home protection', 'Retirement benefit'\]/);
+  // Payroll never read the assignments, so they were removed (2 Dec 2026): a formula applies only when it is
+  // mapped on a pay item, and statutory, tax, take-home and retirement use the built-in treatment.
+  assert.equal(/PIPELINE_ASSIGNMENT_TYPES|AssignmentModal|setTab\('assignments'\)/.test(source), false, 'the Pipeline assignments tab is gone');
+  assert.equal(/employeeGroup/.test(source), false, 'no screen re-declares employee group');
+  assert.equal(/item\.frequency/.test(source), false, 'no screen re-declares frequency');
 });
 
 test('the configuration screens no longer carry the unenforced triple', async () => {

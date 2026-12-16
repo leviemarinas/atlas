@@ -1,3 +1,4 @@
+import { asPolicyCode } from './policyCodes.js';
 /**
  * Shared payroll taxonomy distilled from Annex B and the Phase II BRD audit.
  * Company Rules, policy codes, service configuration, and employee payroll
@@ -39,7 +40,7 @@ export const companyRuleTaxonomy = {
 };
 
 const rule = (id, category, subcategory, text, policyCode, enabled = true) => ({
-  id, category, subcategory, rule: text, policyCode, parameter: policyCode, enabled,
+  id, category, subcategory, rule: text, policyCode: asPolicyCode(policyCode), parameter: asPolicyCode(policyCode), enabled,
   // Effective from 2025 so the seeded 2025 payout calendars have policies that apply;
   // a policy only reaches a run whose payroll period its effective window covers.
   status: enabled ? 'Active' : 'Inactive', version: '1.0', effectiveFrom: '2025-01-01', effectiveTo: '',
@@ -53,7 +54,7 @@ export const requirementRuleSeeds = [
   rule(4, 'Pay and Earnings', 'Earnings and Allowances', 'Recurring earnings follow the employee payment frequency and selected period start and end.', 'ERN-001'),
   rule(5, 'Pay and Earnings', 'Variable Allowances', 'Adjust variable allowances by approved hours or days worked and the assigned timekeeping basis.', 'ERN-004'),
   rule(6, 'Pay and Earnings', '13th Month Pay and Bonuses', 'Apply the annual non-taxable ceiling across all bonus types, YTD balances, and previous-employer records.', 'BON-003'),
-  rule(7, 'Pay and Earnings', '13th Month Pay and Bonuses', 'Use the configured bonus hierarchy when the remaining non-taxable ceiling cannot cover all bonus types.', 'BON-004'),
+  rule(7, 'Pay and Earnings', '13th Month Pay and Bonuses', 'When the remaining non-taxable ceiling cannot cover all bonus types, use it oldest bonus first, or in the order set on the payroll transaction.', 'BON-004'),
   rule(8, 'Pay and Earnings', 'De Minimis Benefits', 'Limit each de minimis benefit to its active ceiling and reclassify excess amounts as taxable earnings.', 'DMN-001'),
   rule(9, 'Pay and Earnings', 'Earning Reclassification', 'Reclassification must preserve net pay while moving YTD amounts between taxable and non-taxable codes.', 'RCL-001'),
   rule(10, 'Pay and Earnings', 'Gross Up', 'Iterate gross pay and withholding tax until the employee receives the required guaranteed net amount.', 'GUP-001'),

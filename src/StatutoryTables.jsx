@@ -39,17 +39,15 @@ import {
   X,
 } from '@phosphor-icons/react';
 import { STATUTORY_STORAGE_KEY } from './statutoryService';
-import { agencyDefinitions, agencyGroups, ecFor, effectiveVersionIn, PAYMENT_MODES, seedStatutoryData as seedData, UNIT_AMOUNT, UNIT_PERCENTAGE } from './statutorySchedules';
+import { agencyDefinitions, agencyGroups, DE_MINIMIS_FREQUENCIES, DE_MINIMIS_UNITS, deMinimisFrequency, DM_UNIT_DAYS, DM_UNIT_PERCENT, ecFor, effectiveVersionIn, migrateDeMinimisRow, withLeaveRow, PAYMENT_MODES, seedStatutoryData as seedData, UNIT_AMOUNT, UNIT_PERCENTAGE } from './statutorySchedules';
 import { formatUsDate } from './textFormat.js';
 import { useRole } from './RoleContext';
 import { visibleTiles } from './moduleAccess';
 import { PayrollDashboard } from './PayrollDashboard.jsx';
 import { rejectUpload } from './uploadErrorLog.js';
 import { DateInput } from './DateInput.jsx';
-import { referenceRows } from './ReferenceTables.jsx';
-
-/** The benefit names a De Minimis threshold row can take: the active rows of Reference Table > De Minimis Benefits. */
-const deMinimisBenefitNames = () => referenceRows('de-minimis-benefits').filter(row => (row.status || 'Active') === 'Active').map(row => row.name).filter(Boolean);
+// 10 Dec 2026: the benefit names moved here from Reference Table > Generic Information > De Minimis Benefit (now retired).
+import { BENEFIT_NAME_MAX } from './deMinimisBenefits.js';
 
 const STORAGE_KEY = STATUTORY_STORAGE_KEY;
 
@@ -133,6 +131,8 @@ const fieldValue = (agency, row, key) => {
 
 /** The De Minimis ceiling setup and the Annual Tax table, as the mockup had them. */
 function legacyFieldValue(agency, row, key) {
+  if (agency === 'deMinimis' && key === 'ceiling' && row.thresholdUnit === DM_UNIT_PERCENT) return `${Number(row.ceiling || 0)}%`;
+  if (agency === 'deMinimis' && key === 'ceiling' && row.thresholdUnit === DM_UNIT_DAYS) return `${Number(row.ceiling || 0)} days`;
   if (/Rate/i.test(key) && !['text', 'select', 'locked'].includes(fieldType(agency, key))) return `${Number(row[key] || 0).toFixed(2)}%`;
   if (['text', 'select', 'locked'].includes(fieldType(agency, key))) return row[key] || '—';
   return php(row[key]);
@@ -165,7 +165,7 @@ function readData() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
     if (!saved) return seedData();
-    Object.entries(saved).forEach(([agency, versions]) => Array.isArray(versions) && versions.forEach(version => { version.rows = (version.rows || []).map(row => migrateRow(agency, row)); }));
+    Object.entries(saved).forEach(([agency, versions]) => Array.isArray(versions) && versions.forEach(version => { version.rows = (agency === 'deMinimis' ? withLeaveRow(version).rows : version.rows || []).map(row => (agency === 'deMinimis' ? migrateDeMinimisRow(row, version.effectiveDate) : migrateRow(agency, row))); }));
     // A stored payload written before Tax Tables existed has no rows for the new
     // registers; seed only the agencies it is missing so saved edits survive.
     const seeded = seedData();
@@ -352,8 +352,7 @@ function AlignedEntryModal({ agency, row, isTaxGroup, onClose, onSave, readOnly 
 /** The De Minimis ceiling setup and Annual Tax entry form, unchanged from the mockup. */
 function EntryModal({ agency, row, onClose, onSave, readOnly = false, taken = [] }) {
   const def = agencyDefinitions[agency];
-  // De Minimis: Benefit Name lists the reference table's benefits not yet in this version (and the row's own).
-  const optionsOf = (key, options) => (agency === 'deMinimis' && key === 'benefitName' ? deMinimisBenefitNames().filter(name => name === row?.benefitName || !taken.includes(name)) : options);
+  const optionsOf = (key, options) => options;
   const [draft, setDraft] = useState({ ...(def.taxType ? { taxType: def.taxType } : {}), ...row });
   const submit = event => {
     event.preventDefault();
@@ -366,7 +365,9 @@ function EntryModal({ agency, row, onClose, onSave, readOnly = false, taken = []
       <form onSubmit={submit}>
         <div className="statutory-entry-grid">
           {def.fields.map(([key, label, type, options]) => <label key={key}>{label}{!readOnly && <span className="required">*</span>}
-            {readOnly ? <strong>{fieldValue(agency, draft, key)}</strong> : type === 'locked' ? <input value={def.taxType || ''} disabled /> : type === 'select' ? <select required value={draft[key] || ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })}><option value="">Please select</option>{(optionsOf(key, options) || []).map(option => <option key={option}>{option}</option>)}</select> : <input required type={type === 'text' ? 'text' : 'number'} step={type === 'text' ? undefined : '0.01'} min={type === 'text' ? undefined : '0'} value={draft[key] ?? ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })} />}
+            {readOnly ? <strong>{fieldValue(agency, draft, key)}</strong> : type === 'locked' ? <input value={def.taxType || ''} disabled /> : type === 'select' ? <select required value={draft[key] || ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })}><option value="">Please select</option>{(optionsOf(key, options) || []).map(option => <option key={option}>{option}</option>)}</select> : <input required maxLength={agency === 'deMinimis' && key === 'benefitName' ? BENEFIT_NAME_MAX : undefined} type={type === 'text' ? 'text' : 'number'} step={type === 'text' ? undefined : '0.01'} min={type === 'text' ? undefined : '0'} placeholder={agency === 'deMinimis' && key === 'ceiling' ? (draft.thresholdUnit === DM_UNIT_PERCENT ? '0.00 %' : draft.thresholdUnit === DM_UNIT_DAYS ? '0 days' : '₱ 0.00') : undefined} value={draft[key] ?? ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })} />}
+            {!readOnly && agency === 'deMinimis' && key === 'ceiling' && draft.thresholdUnit === DM_UNIT_PERCENT && <small className="field-hint">Percent of the daily minimum wage of the employee's region</small>}
+            {!readOnly && agency === 'deMinimis' && key === 'ceiling' && draft.thresholdUnit === DM_UNIT_DAYS && <small className="field-hint">Days of converted unused leave a year; the companies' De Minimis Leave Threshold starts from it</small>}
           </label>)}
         </div>
         {def.note && <p className="statutory-entry-note">{def.note}</p>}
@@ -386,9 +387,9 @@ function AgencySidebar({ agency, setAgency, mode, onBack, group }) {
   </aside>;
 }
 
-function VersionView({ version, def, onClose }) {
+function VersionView({ version, def, agency, onClose }) {
   return <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}><section className="modal statutory-entry-modal" role="dialog" aria-modal="true" aria-label="View details"><header><h2>View Details</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header>
-    <div className="statutory-entry-grid">{[['Code', version.code], ['Table', version.name || def.name], ['Effective Date', formatUsDate(version.effectiveDate)], ['Status', version.status], ['Last Updated By', version.updatedBy || version.createdBy], ['Last Updated Date', version.updatedAt || version.createdAt], ['Rows', String(version.rows?.length || 0)]].map(([label, value]) => <label key={label}>{label}<strong>{value}</strong></label>)}</div>
+    <div className="statutory-entry-grid">{[['Code', version.code], [agency === 'deMinimis' ? 'De Minimis Name' : 'Table', version.name || def.name], ['Effective Date', formatUsDate(version.effectiveDate)], ...(agency === 'deMinimis' ? [['Hold Date', version.holdDate ? formatUsDate(version.holdDate) : '—']] : []), ['Status', version.status], ['Last Updated By', version.updatedBy || version.createdBy], ['Last Updated Date', version.updatedAt || version.createdAt], ['Rows', String(version.rows?.length || 0)]].map(([label, value]) => <label key={label}>{label}<strong>{value}</strong></label>)}</div>
     <div className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={onClose}>Close</button></div></section></div>;
 }
 
@@ -401,7 +402,7 @@ function AuditTrail({ versions, def, onClose }) {
 const EMPTY_VERSION_FILTER = { code: '', name: '', createdBy: '', created: '', effective: '', updatedBy: '', updated: '', status: '' };
 
 /** Atlas's "Filter Table" pop-up of a version list. */
-function VersionFilterModal({ value, isTaxGroup, onApply, onClose }) {
+function VersionFilterModal({ value, isTaxGroup, nameLabel, onApply, onClose }) {
   const [draft, setDraft] = useState(value);
   const text = (key, label) => <label key={key}>{label}<input value={draft[key]} onChange={event => setDraft({ ...draft, [key]: event.target.value })} /></label>;
   const date = (key, label) => <label key={key}>{label}<DateInput value={draft[key]} onChange={next => setDraft({ ...draft, [key]: next })} /></label>;
@@ -409,6 +410,7 @@ function VersionFilterModal({ value, isTaxGroup, onApply, onClose }) {
     <div className="statutory-entry-grid">
       {text('code', 'Code')}
       {isTaxGroup && text('name', 'Tax Table Name')}
+      {!isTaxGroup && nameLabel && text('name', nameLabel)}
       {isTaxGroup && text('createdBy', 'Created By')}
       {isTaxGroup && date('created', 'Date Created')}
       {date('effective', 'Effective Date')}
@@ -417,6 +419,23 @@ function VersionFilterModal({ value, isTaxGroup, onApply, onClose }) {
       <label>Status<select value={draft.status} onChange={event => setDraft({ ...draft, status: event.target.value })}><option value="">All</option><option>Active</option><option>Inactive</option></select></label>
     </div>
     <div className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={() => onApply(EMPTY_VERSION_FILTER)}>Reset</button><button type="button" className="button primary" onClick={() => onApply(draft)}>Apply Filter</button></div>
+  </section></div>;
+}
+
+/** Filter of a version's rows (De Minimis, 14 Dec 2026): one field per column, as the version list's Filter. */
+function RowFilterModal({ columns, fields, value, onApply, onClose }) {
+  const [draft, setDraft] = useState(value);
+  const empty = Object.fromEntries(columns.map(([key]) => [key, '']));
+  return <div className="modal-backdrop" role="presentation"><section className="modal statutory-entry-modal" role="dialog" aria-modal="true" aria-label="Filter Table"><header><h2>Filter Table</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header>
+    <div className="statutory-entry-grid">
+      {columns.map(([key, label]) => {
+        const options = (fields.find(field => field[0] === key) || [])[3];
+        return <label key={key}>{label}{Array.isArray(options)
+          ? <select value={draft[key] || ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })}><option value="">All</option>{options.map(option => <option key={option}>{option}</option>)}</select>
+          : <input value={draft[key] || ''} onChange={event => setDraft({ ...draft, [key]: event.target.value })} />}</label>;
+      })}
+    </div>
+    <div className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={() => onApply(empty)}>Reset</button><button type="button" className="button primary" onClick={() => onApply(draft)}>Apply Filter</button></div>
   </section></div>;
 }
 
@@ -516,6 +535,10 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
   const [versionFilter, setVersionFilter] = useState(EMPTY_VERSION_FILTER);
   const [versionFilterOpen, setVersionFilterOpen] = useState(false);
   const [columnFilter, setColumnFilter] = useState({ key: '', value: '' });
+  // De Minimis (14 Dec 2026): Search, Filter, Add and Export, as the Atlas-aligned tables.
+  const [rowFilter, setRowFilter] = useState({});
+  const [rowFilterOpen, setRowFilterOpen] = useState(false);
+  const filterButton = agency === 'deMinimis';
   const [unitFilter, setUnitFilter] = useState('');
   const [auditOpen, setAuditOpen] = useState(false);
   const [versionViewing, setVersionViewing] = useState(null);
@@ -539,7 +562,7 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
   const contains = (value, wanted) => !wanted || String(value || '').toLowerCase().includes(wanted.trim().toLowerCase());
   const shownVersions = versions
     .filter(item => `${item.code} ${item.name || ''} ${item.effectiveDate} ${formatUsDate(item.effectiveDate)} ${longDate(item.effectiveDate)}`.toLowerCase().includes(query.toLowerCase()))
-    .filter(item => (aligned
+    .filter(item => (aligned || filterButton
       ? contains(item.code, versionFilter.code) && contains(item.name || def.name, versionFilter.name) && contains(item.createdBy, versionFilter.createdBy) && contains(item.updatedBy || item.createdBy, versionFilter.updatedBy)
         && (!versionFilter.created || createdIso(item) === versionFilter.created) && (!versionFilter.effective || item.effectiveDate === versionFilter.effective)
         && (!versionFilter.updated || updatedIso(item) === versionFilter.updated) && (!versionFilter.status || item.status === versionFilter.status)
@@ -554,7 +577,7 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
   const isNewVersion = !!draft && !allVersions.some(item => item.id === draft.id);
   const locked = !isNewVersion;
   useEffect(() => localStorage.setItem(STORAGE_KEY, JSON.stringify(data)), [data]);
-  useEffect(() => { setSelectedId(null); setViewOnly(false); setDraft(null); setQuery(''); setFilters({ status: '', effective: '', updated: '' }); setVersionFilter(EMPTY_VERSION_FILTER); setColumnFilter({ key: '', value: '' }); setUnitFilter(''); }, [agency, mode]);
+  useEffect(() => { setSelectedId(null); setViewOnly(false); setDraft(null); setQuery(''); setFilters({ status: '', effective: '', updated: '' }); setVersionFilter(EMPTY_VERSION_FILTER); setRowFilter({}); setColumnFilter({ key: '', value: '' }); setUnitFilter(''); }, [agency, mode]);
   useEffect(() => {
     if (mode === 'settings' && selectedId && !selected) return;
     setDraft(selected ? { ...selected, rows: selected.rows.map(row => ({ ...row })) } : null);
@@ -572,7 +595,8 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
   const visibleRows = useMemo(() => (tableVersion?.rows || [])
     .filter(row => Object.values(row).join(' ').toLowerCase().includes(query.toLowerCase()))
     .filter(row => !unitFilter || row.unit === unitFilter)
-    .filter(row => !columnFilter.key || !columnFilter.value.trim() || String(fieldValue(agency, row, columnFilter.key)).toLowerCase().includes(columnFilter.value.trim().toLowerCase())), [tableVersion, query, columnFilter, unitFilter, agency]);
+    .filter(row => !columnFilter.key || !columnFilter.value.trim() || String(fieldValue(agency, row, columnFilter.key)).toLowerCase().includes(columnFilter.value.trim().toLowerCase()))
+    .filter(row => Object.entries(rowFilter).every(([key, wanted]) => !String(wanted || '').trim() || [row[key], fieldValue(agency, row, key)].some(value => String(value ?? '').toLowerCase().includes(String(wanted).trim().toLowerCase())))), [tableVersion, query, columnFilter, unitFilter, rowFilter, agency]);
 
   const openVersion = (item, readOnly) => { setViewOnly(readOnly); setSelectedId(item.id); };
   const closeVersion = () => { setSelectedId(null); setDraft(null); setViewOnly(false); };
@@ -586,6 +610,7 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
       if (!draft.effectiveDate) { notify({ type: 'error', message: 'Effective date cannot be empty.' }); return; }
       if (isTaxGroup && isNewVersion && !String(draft.name || '').trim()) { notify({ type: 'error', message: 'Tax Table Name is required.' }); return; }
     } else if (!draft.effectiveDate || !draft.status) { notify({ type: 'error', message: 'Effective date and status are required.' }); return; }
+    if (agency === 'deMinimis' && draft.holdDate && String(draft.holdDate) <= String(draft.effectiveDate)) { notify({ type: 'error', message: 'Hold Date must be after the Effective Date.' }); return; }
     const dateTaken = allVersions.find(item => item.id !== draft.id && item.status !== 'Deleted' && item.effectiveDate === draft.effectiveDate);
     if (dateTaken) { notify({ type: 'error', message: `A ${def.short} table effective ${draft.effectiveDate} already exists.` }); return; }
     if (isNewVersion && !draft.rows.length) { notify({ type: 'error', message: aligned ? `Add at least one ${WITHHOLDING.has(agency) ? 'entry' : 'bracket'} before saving.` : `Add at least one ${isTaxGroup ? 'bracket or row' : 'bracket'} before saving.` }); return; }
@@ -631,8 +656,13 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
       if (overlap) { notify({ type: 'error', message: 'This bracket overlaps an existing compensation range in the same version.' }); return; }
     }
     if (agency === 'deMinimis' && Number(entry.ceiling || 0) < 0) { notify({ type: 'error', message: 'A De Minimis ceiling cannot be negative.' }); return; }
-    if (agency === 'deMinimis' && !deMinimisBenefitNames().includes(entry.benefitName)) { notify({ type: 'error', message: 'Pick the Benefit Name from Reference Table > De Minimis Benefits.' }); return; }
-    if (agency === 'deMinimis' && draft.rows.some(row => row.id !== entry.id && row.benefitName === entry.benefitName)) { notify({ type: 'error', message: `${entry.benefitName} is already in this version.` }); return; }
+    if (agency === 'deMinimis' && entry.thresholdUnit === DM_UNIT_PERCENT && Number(entry.ceiling || 0) > 100) { notify({ type: 'error', message: 'A % of Minimum Wage ceiling cannot be more than 100.' }); return; }
+    if (agency === 'deMinimis' && entry.thresholdUnit === DM_UNIT_DAYS && Number(entry.ceiling || 0) > 365) { notify({ type: 'error', message: 'A Days ceiling cannot be more than 365.' }); return; }
+    // Benefit Name is typed (10 Dec 2026): required, at most 100 characters, unique in the version whatever the letter case.
+    if (agency === 'deMinimis') entry = { ...entry, benefitName: String(entry.benefitName || '').trim() };
+    if (agency === 'deMinimis' && !entry.benefitName) { notify({ type: 'error', message: 'Benefit Name is required.' }); return; }
+    if (agency === 'deMinimis' && entry.benefitName.length > BENEFIT_NAME_MAX) { notify({ type: 'error', message: `Benefit Name must be at most ${BENEFIT_NAME_MAX} characters.` }); return; }
+    if (agency === 'deMinimis' && draft.rows.some(row => row.id !== entry.id && String(row.benefitName || '').trim().toLowerCase() === entry.benefitName.toLowerCase())) { notify({ type: 'error', message: `${entry.benefitName} is already in this version.` }); return; }
     const id = entry.id || Math.max(0, ...draft.rows.map(row => Number(row.id) || 0)) + 1;
     setDraft(previous => ({ ...previous, rows: entry.id ? previous.rows.map(row => row.id === entry.id ? { ...entry, id } : row) : [...previous.rows, { ...entry, id }] }));
     setEntryEditing(undefined);
@@ -671,6 +701,18 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
         def.fields.forEach(([key, label, type]) => {
           if (!['text', 'select'].includes(type) && Number.isNaN(Number(item[key]))) errors.push({ row: index + 2, field: label, reason: 'Must be a number.' });
         });
+        if (agency === 'deMinimis') {
+          item.benefitName = String(item.benefitName || '').trim();
+          if (!item.benefitName) errors.push({ row: index + 2, field: 'Benefit Name', reason: 'Benefit Name is required.' });
+          else if (item.benefitName.length > BENEFIT_NAME_MAX) errors.push({ row: index + 2, field: 'Benefit Name', value: item.benefitName, reason: `Must be at most ${BENEFIT_NAME_MAX} characters.` });
+          else if (rows.slice(0, index).some(other => String(other.benefitName || '').trim().toLowerCase() === item.benefitName.toLowerCase())) errors.push({ row: index + 2, field: 'Benefit Name', value: item.benefitName, reason: 'Already in this file.' });
+          if (!item.thresholdUnit) item.thresholdUnit = DE_MINIMIS_UNITS[0];
+          if (!DE_MINIMIS_UNITS.includes(item.thresholdUnit)) errors.push({ row: index + 2, field: 'Threshold Unit', value: item.thresholdUnit, reason: `Must be ${DE_MINIMIS_UNITS.join(' or ')}.` });
+          item.frequency = deMinimisFrequency(item.frequency);
+          if (!DE_MINIMIS_FREQUENCIES.includes(item.frequency)) errors.push({ row: index + 2, field: 'Ceiling Frequency', value: item.frequency, reason: `Must be one of ${DE_MINIMIS_FREQUENCIES.join(', ')}.` });
+          if (item.thresholdUnit === DM_UNIT_DAYS && Number(item.ceiling) > 365) errors.push({ row: index + 2, field: 'Non-Taxable Ceiling', value: item.ceiling, reason: 'A Days ceiling cannot be more than 365.' });
+          if (item.thresholdUnit === DM_UNIT_PERCENT && Number(item.ceiling) > 100) errors.push({ row: index + 2, field: 'Non-Taxable Ceiling', value: item.ceiling, reason: 'A % of Minimum Wage ceiling cannot be more than 100.' });
+        }
         if ('minimum' in item && 'maximum' in item && Number(item.maximum) > 0 && Number(item.minimum) > Number(item.maximum)) errors.push({ row: index + 2, field: 'Minimum', value: item.minimum, reason: 'The minimum cannot be higher than the maximum.' });
       });
       if (!rows.length) errors.push({ reason: 'The file has no data rows.' });
@@ -686,12 +728,14 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
   const renderTable = version => <>
     <div className="statutory-toolbar">
       <div className="search-box"><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search..." /><MagnifyingGlass /></div>
-      {RATE_OR_AMOUNT.has(agency)
+      {filterButton
+        ? <button className="button secondary" onClick={() => setRowFilterOpen(true)}><Funnel /> Filter{Object.values(rowFilter).some(value => String(value || '').trim()) ? ' (on)' : ''}</button>
+        : RATE_OR_AMOUNT.has(agency)
         ? <select value={unitFilter} onChange={event => setUnitFilter(event.target.value)} aria-label="Filter by Unit"><option value="">Unit: All</option><option value={UNIT_PERCENTAGE}>{UNIT_PERCENTAGE}</option><option value={UNIT_AMOUNT}>{UNIT_AMOUNT}</option></select>
         : <select value={columnFilter.key} onChange={event => setColumnFilter({ key: event.target.value, value: '' })} aria-label="Filter by column"><option value="">Filter by column</option>{tableColumns.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select>}
       {columnFilter.key && <input value={columnFilter.value} onChange={event => setColumnFilter({ ...columnFilter, value: event.target.value })} placeholder="Contains" aria-label="Filter value" />}
       <div className="toolbar-spacer" />
-      {canEdit && !locked && <><button className="button primary" onClick={() => setEntryEditing(null)}><Plus /> Add</button><button className="button secondary" onClick={() => downloadTemplate(def, version)}><DownloadSimple /> Download Template</button><button className="button secondary" onClick={() => importRef.current?.click()}><UploadSimple /> Upload</button><input className="sr-only" ref={importRef} type="file" accept=".csv,text/csv" onChange={importRows} /></>}
+      {canEdit && !locked && <><button className="button primary" onClick={() => setEntryEditing(null)}><Plus /> Add</button>{!filterButton && <><button className="button secondary" onClick={() => downloadTemplate(def, version)}><DownloadSimple /> Download Template</button><button className="button secondary" onClick={() => importRef.current?.click()}><UploadSimple /> Upload</button><input className="sr-only" ref={importRef} type="file" accept=".csv,text/csv" onChange={importRows} /></>}</>}
       {(!aligned || !isNewVersion) && <ExportMenu onExport={format => { exportTable(def, { ...version, rows: visibleRows }, format, aligned ? tableColumns : def.fields); notify({ type: 'success', message: `${def.short} export prepared from what is shown.` }); }} />}
     </div>
     <div className="table-card statutory-table-card"><table className="statutory-table"><thead><tr>{tableColumns.map(([, label]) => <th key={label}>{label}</th>)}{showActions && <th>Action</th>}</tr></thead><tbody>
@@ -703,10 +747,12 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
   const versionHeaders = aligned && isTaxGroup
     ? ['Code', 'Tax Table Name', 'Created By', 'Date Created', 'Effective Date', 'Status', 'Last Updated By', 'Last Updated Date', 'Action']
     : isTaxGroup ? ['Code', 'Tax Table Name', 'Created By', 'Date Created', 'Effective Date', 'Last Updated By', 'Last Updated Date', 'Status', 'Action']
-      : ['Code', 'Effective Date', 'Last Updated By', 'Last Updated Date', 'Status', 'Action'];
+      : agency === 'deMinimis' ? ['Code', 'De Minimis Name', 'Effective Date', 'Hold Date', 'Last Updated By', 'Last Updated Date', 'Status', 'Action']
+        : ['Code', 'Effective Date', 'Last Updated By', 'Last Updated Date', 'Status', 'Action'];
   const versionCells = item => {
     const status = <span className={`status-pill ${item.status.toLowerCase()}`}>{item.status}</span>;
     const code = <><button className="table-link" onClick={() => (aligned ? openVersion(item, true) : setVersionViewing(item))}>{item.code}</button>{item.supersedes && <small>supersedes {item.supersedes}</small>}</>;
+    if (agency === 'deMinimis') return [code, item.name || def.name, formatUsDate(item.effectiveDate), item.holdDate ? formatUsDate(item.holdDate) : '—', item.updatedBy || item.createdBy, item.updatedAt || item.createdAt, status];
     if (!aligned) return [code, ...(isTaxGroup ? [item.name || def.name, item.createdBy || '—', item.createdOn ? formatUsDate(item.createdOn) : (item.createdAt || '—')] : []), formatUsDate(item.effectiveDate), item.updatedBy || item.createdBy, item.updatedAt || item.createdAt, status];
     const updated = longDateTime(item.updatedAt || item.createdAt);
     return isTaxGroup
@@ -721,11 +767,12 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
     <AgencySidebar agency={agency} setAgency={setAgency} mode={mode} onBack={onBack} group={group} />
     <main className="statutory-main">
       {!tableVersion && mode === 'settings' ? <>
-        <div className="page-heading"><div><p className="breadcrumb">Settings / {groupTitle}</p><h1>{def.name}</h1><p className="page-description">Maintain current and historical {isTaxGroup ? 'tax' : 'statutory'} table versions for ABC Company Ltd.</p></div></div>
-        {aligned
+        <div className="page-heading"><div><p className="breadcrumb">Settings / {groupTitle}</p><h1>{def.name}</h1><p className="page-description">{agency === 'deMinimis' ? 'The De Minimis benefits and their thresholds, kept as dated versions. Earning Configuration and payroll read them from here.' : `Maintain current and historical ${isTaxGroup ? 'tax' : 'statutory'} table versions for ABC Company Ltd.`}</p></div></div>
+        {<>
+        {aligned || filterButton
           ? <div className="statutory-toolbar"><div className="search-box"><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search..." /><MagnifyingGlass /></div>
             <button className="button secondary" onClick={() => setVersionFilterOpen(true)}><Funnel /> Filter{versionFilterActive ? ' (on)' : ''}</button>
-            <div className="toolbar-spacer" />{isPaAdmin && <button className="button primary" onClick={addVersion}><Plus /> Add</button>}<ExportMenu onExport={format => exportTable(def, shownVersions[0] || versions[0], format, def.columns)} /></div>
+            <div className="toolbar-spacer" />{isPaAdmin && <button className="button primary" onClick={addVersion}><Plus /> Add</button>}<ExportMenu onExport={format => exportTable(def, shownVersions[0] || versions[0], format, aligned ? def.columns : undefined)} /></div>
           : <div className="statutory-toolbar"><div className="search-box"><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search code, name or effective date..." /><MagnifyingGlass /></div>
             <select value={filters.status} onChange={event => setFilters({ ...filters, status: event.target.value })} aria-label="Filter by status"><option value="">Status</option><option>Active</option><option>Inactive</option></select>
             <label className="statutory-filter-date">Effective Date<DateInput value={filters.effective} onChange={value => setFilters({ ...filters, effective: value })} /></label>
@@ -733,18 +780,20 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
             {(filters.status || filters.effective || filters.updated || query) && <button className="button secondary" onClick={() => { setFilters({ status: '', effective: '', updated: '' }); setQuery(''); }}>Clear</button>}
             <div className="toolbar-spacer" />{isPaAdmin && <button className="button primary" onClick={addVersion}><Plus /> Add</button>}<button className="button secondary" onClick={() => setAuditOpen(true)}><ClockCounterClockwise /> Audit trail</button><ExportMenu onExport={format => exportTable(def, shownVersions[0] || versions[0], format)} /></div>}
         <div className="table-card statutory-version-card"><table><thead><tr>{versionHeaders.map(label => <th key={label}>{label}</th>)}</tr></thead><tbody>{shownVersions.length ? shownVersions.map(item => <tr key={item.id}>{versionCells(item).map((cell, index) => <td key={index}>{cell}</td>)}<td>{versionActions(item)}</td></tr>) : <tr><td colSpan={versionHeaders.length}><div className="empty-state compact"><h3>No tables found</h3><p>Change the search or the filters.</p></div></td></tr>}</tbody></table></div>
+        </>}
       </> : tableVersion ? <>
         {mode === 'settings' && <button className="inline-back" onClick={() => (aligned && !viewOnly && canEdit ? setDiscardVersion(true) : closeVersion())}><ArrowLeft /> {def.short} versions</button>}
-        <div className="page-heading"><div><p className="breadcrumb">{mode === 'settings' ? 'Settings' : 'Payroll'} / {groupTitle} / {def.short}</p><h1>{def.name}</h1><p className="page-description">{mode === 'settings' ? (viewOnly ? `View this ${isTaxGroup ? 'tax' : 'statutory'} table version.` : `Add or revise ${isTaxGroup ? 'tax brackets and rates' : 'contribution brackets'} before activating this version.`) : 'View the active table used by the current payroll computation.'}</p></div>{mode === 'payroll' && <span className="controlled-badge"><CheckCircle weight="fill" /> Active approved version</span>}</div>
+        <div className="page-heading"><div><p className="breadcrumb">{mode === 'settings' ? 'Settings' : 'Payroll'} / {groupTitle} / {def.short}</p><h1>{def.name}</h1><p className="page-description">{mode === 'settings' ? (viewOnly ? `View this ${isTaxGroup ? 'tax' : 'statutory'} table version.` : agency === 'deMinimis' ? 'Add or revise the benefits and their thresholds before activating this version.' : `Add or revise ${isTaxGroup ? 'tax brackets and rates' : 'contribution brackets'} before activating this version.`) : 'View the active table used by the current payroll computation.'}</p></div>{mode === 'payroll' && <span className="controlled-badge"><CheckCircle weight="fill" /> Active approved version</span>}</div>
         <section className="statutory-version-meta">
           {mode === 'settings' ? <>
             <label>Code<input value={draft.code || (aligned ? 'Auto-generated on save' : 'Generated when saved')} disabled /></label>
-            {(!aligned || isTaxGroup) && <label>{aligned ? 'Tax Table Name' : 'Table Name'}{aligned && isNewVersion && <span className="required">*</span>}<input value={aligned ? (draft.name || '') : (draft.name || def.name)} placeholder={aligned ? def.name : undefined} onChange={event => setDraft({ ...draft, name: event.target.value })} disabled={!canEdit || locked} /></label>}
+            {(!aligned || isTaxGroup) && <label>{aligned ? 'Tax Table Name' : agency === 'deMinimis' ? 'De Minimis Name' : 'Table Name'}{aligned && isNewVersion && <span className="required">*</span>}<input value={aligned ? (draft.name || '') : (draft.name || def.name)} placeholder={aligned ? def.name : undefined} onChange={event => setDraft({ ...draft, name: event.target.value })} disabled={!canEdit || locked} /></label>}
             <label>Effective Date<DateInput value={draft.effectiveDate} onChange={value => setDraft({ ...draft, effectiveDate: value })} disabled={!canEdit} /></label>
+            {agency === 'deMinimis' && <label>Hold Date<DateInput value={draft.holdDate || ''} onChange={value => setDraft({ ...draft, holdDate: value })} disabled={!canEdit} /><small className="field-hint">Optional. Payroll periods ending on or after it do not use this version.</small></label>}
             <label>Status<select value={draft.status} onChange={event => setDraft({ ...draft, status: event.target.value })} disabled={!canEdit}><option>Active</option><option>Inactive</option></select></label>
           </> : <><span><small>Effective</small><strong>{aligned ? longDate(activeVersion.effectiveDate) : formatUsDate(activeVersion.effectiveDate)}</strong></span><span><small>Version</small><strong>{activeVersion.code}</strong></span><span><small>Status</small><strong>Active</strong></span></>}
         </section>
-        <section className="statutory-table-section"><div className="workspace-copy"><h2>{def.name}</h2><p>{mode === 'settings' ? (isTaxGroup ? 'Tax brackets, rates and fixed amounts.' : 'Contribution brackets and employee/employer shares.') : 'Approved brackets are read-only in Payroll.'}</p></div>{renderTable(tableVersion)}</section>
+        <section className="statutory-table-section"><div className="workspace-copy"><h2>{def.name}</h2><p>{mode === 'settings' ? (isTaxGroup ? 'Tax brackets, rates and fixed amounts.' : agency === 'deMinimis' ? 'Each benefit with its Threshold Unit, Non-Taxable Ceiling and Ceiling Frequency.' : 'Contribution brackets and employee/employer shares.') : 'Approved brackets are read-only in Payroll.'}</p></div>{renderTable(tableVersion)}</section>
         {mode === 'settings' && (viewOnly
           ? <div className="statutory-save-row"><button className="button secondary" onClick={closeVersion}>Back</button></div>
           : !canEdit
@@ -755,8 +804,9 @@ export function StatutoryTables({ mode = 'settings', group = 'statutory', onBack
         <div className="empty-state compact"><h3>No active table</h3><p>No active {def.short} table is effective as of {todayIso()}.</p></div>
       </> : null}
     </main>
-    {versionViewing && <VersionView version={versionViewing} def={def} onClose={() => setVersionViewing(null)} />}
-    {versionFilterOpen && <VersionFilterModal value={versionFilter} isTaxGroup={isTaxGroup} onClose={() => setVersionFilterOpen(false)} onApply={next => { setVersionFilter(next); setVersionFilterOpen(false); }} />}
+    {versionViewing && <VersionView version={versionViewing} def={def} agency={agency} onClose={() => setVersionViewing(null)} />}
+    {rowFilterOpen && <RowFilterModal columns={tableColumns} fields={def.fields} value={rowFilter} onClose={() => setRowFilterOpen(false)} onApply={next => { setRowFilter(next); setRowFilterOpen(false); }} />}
+    {versionFilterOpen && <VersionFilterModal value={versionFilter} isTaxGroup={isTaxGroup} nameLabel={agency === 'deMinimis' ? 'De Minimis Name' : ''} onClose={() => setVersionFilterOpen(false)} onApply={next => { setVersionFilter(next); setVersionFilterOpen(false); }} />}
     {versionDeleting && <div className="modal-backdrop"><section className="modal delete-modal" role="dialog" aria-modal="true" aria-label="Delete table"><header><h2>Delete table</h2><button className="icon-button" onClick={() => setVersionDeleting(null)} aria-label="Close"><X /></button></header><div className="modal-body"><div className="delete-copy"><div className="delete-icon"><Trash /></div><div><h3>Delete “{versionDeleting.code}”?</h3><p>Deleting an entire entry will prevent other users from using this reference in any transaction. Proceed with deletion? This is a soft delete. The audit trail keeps it, and its code is not used again.</p></div></div><div className="modal-actions"><button className="button secondary" onClick={() => setVersionDeleting(null)}>Cancel</button><button className="button danger" onClick={() => deleteVersion(versionDeleting)}>Delete</button></div></div></section></div>}
     {entryDeleting && <div className="modal-backdrop"><section className="modal delete-modal" role="dialog" aria-modal="true" aria-label="Delete entry"><header><h2>Delete entry</h2><button className="icon-button" onClick={() => setEntryDeleting(null)} aria-label="Close"><X /></button></header><div className="modal-body"><div className="delete-copy"><div className="delete-icon"><Trash /></div><div><h3>Delete this entry?</h3><p>It is removed from this new version. Nothing is saved until you select Save.</p></div></div><div className="modal-actions"><button className="button secondary" onClick={() => setEntryDeleting(null)}>Cancel</button><button className="button danger" onClick={() => deleteEntry(entryDeleting)}>Delete</button></div></div></section></div>}
     {discardVersion && <DiscardDialog message={isNewVersion ? 'The brackets you added have not been saved yet.' : 'Your changes have not been saved yet.'} onCancel={() => setDiscardVersion(false)} onDiscard={() => { setDiscardVersion(false); closeVersion(); }} />}

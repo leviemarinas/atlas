@@ -20,6 +20,7 @@
  * a payslip can always be traced back to the module that owns it.
  */
 
+import { leaveNonTaxableUsedFor } from './leaveThreshold.js';
 import { readPayrollRounding } from './payrollRounding.js';
 import { readHrmData } from './hrmData.js';
 import { currentRoster, readMasterfileList, YTD_AS_OF } from './employeeRoster.js';
@@ -31,6 +32,8 @@ import { graduatedTax } from './statutorySchedules.js';
 import { inheritedEarningRows, overlayMasterfile, readEmployeePayrollStore } from './employeePayrollBridge.js';
 import { readCorrections } from './payrollCorrections.js';
 import { bankFileFor, journalFor, round2, runPayroll, ytdContributionOf } from './payrollEngine.js';
+import { postedItemTotals, readLinks, readVariables } from './formulaVariables.js';
+import { replacementRows } from './formulaReplacements.js';
 
 export const PAYROLL_RUNS_KEY = 'atlas-payroll-runs-v1';
 
@@ -423,6 +426,7 @@ export function newPayrollRun({ runs = [], companyId, year = 2025, month = 'Nove
       recomputeFinalPay: false,
       computeTax: true,
       taxFormulaType: 'Government Table',
+      forecastFormula: '',
       grossUpAll: false,
       payslipTemplate: 'Standard Atlas Payslip',
     },
@@ -677,11 +681,30 @@ export function libraryForRun(run, current = []) {
     frozen: true,
     status: 'Active',
     isBuiltIn: entry.owner !== 'Company-defined',
-    scope: entry.owner === 'Client-specific' || entry.owner === 'Company-defined' ? 'Client-specific' : 'Atlas standard',
+    scope: entry.owner === 'Client-specific' || entry.owner === 'Company-defined' ? 'Client-specific' : 'Global Standard',
     description: entry.description || `Version ${entry.version} as applied by ${run.transactionNumber}.`,
   }));
   const known = new Set(frozen.map(item => item.code));
   return [...frozen, ...current.filter(item => !known.has(item.code))];
+}
+
+/**
+ * Adds what is saved on each employee's Employee Record (Work Assignment) to the employee: the Region Wage (payroll
+ * setup) and, from 15 Dec 2026, the Cost Center, which the journal uses for any cost not covered by Cost Allocation.
+ */
+export function withRegionWage(employees, storage) {
+  let changed = false;
+  const next = employees.map(employee => {
+    let record = null;
+    try { record = JSON.parse(storage?.getItem?.(`atlas-record-${employee.code}-v2`) || 'null'); } catch { record = null; }
+    const regionWage = record?.regionWage || '';
+    const costCenter = String(record?.costCenter || '').trim();
+    if (!regionWage && !costCenter) return employee;
+    changed = true;
+    return { ...employee, ...(costCenter ? { costCenter } : {}), ...(regionWage ? { payroll: { ...(employee.payroll || {}), regionWage } } : {}) };
+  });
+  // Nobody has a Region Wage: the list is passed on as it came.
+  return changed ? next : employees;
 }
 
 export function buildPayrollContext({ companyId, run, hrmData, registers = {}, hierarchy = [], policies = {}, computations, serviceConfig = {}, references = [], staggeredRequests = [], variableAllowances = [], storage } = {}) {
@@ -719,8 +742,12 @@ export function buildPayrollContext({ companyId, run, hrmData, registers = {}, h
     statutoryCollected: statutoryCollectedFor(storedRuns, run),
     // What earlier payrolls of the year paid of each De Minimis earning, for the Used Threshold.
     deMinimisUsed: deMinimisUsedFor(storedRuns, run),
+    // Non-taxable leave-conversion days earlier payrolls of the year paid, against the De Minimis Leave Threshold.
+    leaveNonTaxableUsed: leaveNonTaxableUsedFor(storedRuns, run),
     // Year-to-date is the employee record plus what posted payrolls in the window collected.
-    employees: fromMasterfile ? fromMasterfile.employees : baseEmployees,
+    // Region Wage from the Employee Record (14 Dec 2026): the wage basis of a % of Minimum Wage De Minimis threshold
+    // for an employee who is not a minimum wage earner.
+    employees: withRegionWage(fromMasterfile ? fromMasterfile.employees : baseEmployees, storage || globalThis.localStorage),
     earlierUnposted: earlierUnposted(run, storedRuns).map(item => item.transactionNumber),
     salaryInformation: !paidDeductions.size ? salaryRows : salaryRows.map(info => (!(info.companyDeductions || []).length ? info : {
       ...info,
@@ -746,6 +773,9 @@ export function buildPayrollContext({ companyId, run, hrmData, registers = {}, h
       deductions: registers.deductions || [],
       bonuses: fromMasterfile ? fromMasterfile.bonuses : registers.bonuses || [],
       payCodes: registers.payCodes || [],
+      // SSS maternity claims: payroll supplies {{maternity_days}} from them.
+      sssBenefits: registers.sssBenefits || [],
+      mweRates: registers.mweRates || [],
     },
     // Statutory table slide 6 and 8: the version is the one effective for the payroll period (its cut-off), not the payout date.
     statutory: effectiveStatutorySet(run?.periodEnd || asOf),
@@ -763,6 +793,15 @@ export function buildPayrollContext({ companyId, run, hrmData, registers = {}, h
     serviceConfig,
     references,
     variableAllowances,
+    // Computational Basis › Payroll amounts and Variables (16 Dec 2026): the formulas P&A linked to payroll amounts
+    // for this company, and the variables those formulas read. Travel with the context so the engine stays pure.
+    formulaLinks: readLinks(companyId, storage || globalThis.localStorage),
+    // Company assignment (17 Dec 2026): the formulas that replace a built-in computation, each with its Effectivity
+    // Date and Employee Group. Read from the company's current library (not a frozen snapshot) so the rows carry them.
+    formulaReplacements: replacementRows(computations || []),
+    formulaVariables: readVariables(storage || globalThis.localStorage),
+    // Pay items paid so far this payroll calendar year, for Year to date and Projected for the year variables.
+    ytdItems: run?.config?.ytd?.includePosted === false ? {} : postedItemTotals(postedRunsInYear(storedRuns, run || {})),
     // The non-taxable ceiling the company set up (Bonus Threshold), kept on the transaction when it was created.
     bonusCeiling: Number(run?.config?.bonusCeiling) || 90000,
   };
@@ -963,7 +1002,7 @@ export const payrollReportCatalog = Object.freeze([
   },
   {
     key: 'journal', label: 'Payroll Entry (Journal)', group: 'Accounting',
-    description: 'The balanced accounting entry: each pay item on its configured GL Name and Sub-GL Name, split by its GL Breakdown.',
+    description: 'The balanced accounting entry: each pay item on its configured GL Name and Sub-GL Name, split by its GL Breakdown, and each employee\'s costs split by the employee\'s Cost Allocation.',
     columns: [
       { key: 'account', label: 'GL Account' }, { key: 'description', label: 'Description' },
       { key: 'debitValue', label: 'Debit', money: true }, { key: 'creditValue', label: 'Credit', money: true },
@@ -982,6 +1021,23 @@ export const payrollReportCatalog = Object.freeze([
       key: `exc-${index}`, employeeCode: result.lines.find(line => line.employeeId === row.employeeId)?.employeeCode || '',
       name: row.name, severity: row.severity, message: row.message,
     })),
+  },
+  {
+    // Computational Basis › Payroll amounts (16 Dec 2026): what each linked formula computed, beside the built-in amount.
+    key: 'formula-results', label: 'Formula Results', group: 'Payroll',
+    description: 'Every amount a formula linked in Computational Basis › Payroll amounts computed in this run, with the formula version, the values it used and the built-in amount it replaced.',
+    columns: [
+      { key: 'employeeCode', label: 'Employee No.' }, { key: 'name', label: 'Employee Name' },
+      { key: 'amount', label: 'Payroll Amount' }, { key: 'formula', label: 'Formula' }, { key: 'version', label: 'Version' },
+      { key: 'linkedFrom', label: 'In Force From' }, { key: 'inputs', label: 'Values Used' },
+      { key: 'builtInValue', label: 'Built-in Amount', money: true }, { key: 'amountValue', label: 'Formula Amount', money: true },
+    ],
+    build: result => result.lines.flatMap(line => (line.steps || []).filter(step => step.linkedFormula).map((step, index) => ({
+      key: `${line.employeeId}-${step.seq || index}`, employeeCode: line.employeeCode, name: line.name,
+      amount: `${step.code} ${step.label || ''}`.trim(), formula: step.linkedFormula, version: step.linkedVersion || step.version || '',
+      linkedFrom: step.linkedFrom || '', inputs: Object.entries(step.inputs || {}).map(([code, value]) => `${code} = ${value}`).join('; '),
+      builtInValue: step.builtInAmount, amountValue: step.amount,
+    }))),
   },
   {
     key: 'ytd', label: 'Year-to-Date Balances', group: 'Payroll',
@@ -1636,14 +1692,20 @@ export function ytdWindow(ytd = {}, run = {}) {
   }
   const payout = String(run.payoutDate || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(payout)) return { source: 'Default', start: '', end: '', problem: '' };
-  const year = payout.slice(0, 4);
+  // 16 Dec 2026 (P&A): the default year is the payroll calendar year, the Year the transaction's payroll calendar gives
+  // it, not the payout date's year. A Dec 16-31 payroll of 2025 paid in January 2026 still counts in 2025.
+  const year = String(Number(run.year) || payout.slice(0, 4));
   return {
     source: 'Default',
+    year: Number(year),
     start: YTD_AS_OF.slice(0, 4) === year ? dayAfter(YTD_AS_OF) : `${year}-01-01`,
     end: dayBefore(payout),
     problem: '',
   };
 }
+
+/** The payroll calendar year of a transaction: its Year, or its payout date's year when it has none. */
+export const payrollYearOf = run => Number(run?.year) || Number(String(run?.payoutDate || '').slice(0, 4)) || 0;
 
 /** Earlier regular transactions of the same payment mode that are not posted yet. */
 export function earlierUnposted(run, runs = []) {
@@ -1656,12 +1718,8 @@ export function earlierUnposted(run, runs = []) {
 
 /** What each employee's posted payrolls collected inside the window, keyed by employee id. */
 export function postedYtdFor(runs = [], run = {}) {
-  const window = ytdWindow(run.config?.ytd, run);
   const totals = new Map();
-  runs
-    .filter(row => row.id !== run.id && POSTED_STATUSES.includes(row.status) && row.result && row.payoutDate)
-    .filter(row => (!window.start || row.payoutDate >= window.start) && (!window.end || row.payoutDate <= window.end))
-    .filter(row => !run.payoutDate || row.payoutDate < run.payoutDate)
+  postedRunsInYear(runs, run)
     .forEach(row => row.result.lines.filter(line => line.status === 'Computed').forEach(line => {
       const add = ytdContributionOf(line);
       const current = totals.get(line.employeeId) || {};
@@ -1669,6 +1727,17 @@ export function postedYtdFor(runs = [], run = {}) {
       totals.set(line.employeeId, current);
     }));
   return totals;
+}
+
+/** The posted payrolls a transaction's year to date counts: its payroll calendar year (or the typed dates), before it. */
+export function postedRunsInYear(runs = [], run = {}) {
+  const window = ytdWindow(run.config?.ytd, run);
+  return runs
+    .filter(row => row.id !== run.id && POSTED_STATUSES.includes(row.status) && row.result && row.payoutDate)
+    .filter(row => window.source === 'Default' && window.year
+      ? payrollYearOf(row) === window.year && (window.start.slice(0, 4) !== String(window.year) || window.start.slice(5) === '01-01' || row.payoutDate >= window.start)
+      : (!window.start || row.payoutDate >= window.start) && (!window.end || row.payoutDate <= window.end))
+    .filter(row => !run.payoutDate || row.payoutDate < run.payoutDate);
 }
 
 /** The roster with each employee's year to date topped up by posted payrolls in the window. */

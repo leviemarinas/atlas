@@ -1,3 +1,4 @@
+import { DraggableOrder } from './DraggableOrder.jsx';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -33,9 +34,11 @@ import { configFieldProblems, maxLengthOf, payrollsUsing, usedInPayroll } from '
 import { appendAuditEvent, defaultCompanyRecord, readActiveCompanyId } from './companyRepository';
 import { useRole } from './RoleContext';
 import { effectiveReferenceRow, referenceValues } from './ReferenceTables';
-import { seedVersion } from './statutorySchedules.js';
+import { deMinimisLeaveDays, DM_LEAVE_NAME, DM_UNIT_DAYS, DM_UNIT_PERCENT, migrateDeMinimisRow, seedVersion } from './statutorySchedules.js';
+import { effectiveVersion } from './statutoryService.js';
 import { rejectUpload } from './uploadErrorLog.js';
 import { DateInput } from './DateInput.jsx';
+import { FilterControl, applyFilters } from './CbFilter.jsx';
 import { formatUsDate } from './textFormat.js';
 import {
   SCOPE_KINDS,
@@ -150,6 +153,9 @@ const dateSetFields = () => [
   { key: 'periodEnd', label: 'Period End', type: 'select', options: PAYROLL_PERIODS, half: true },
   { key: 'holdDate', label: 'Hold Date', type: 'date', half: true },
 ];
+/** Deduction Type on Deduction Configuration (3 Dec 2026). Records saved with the older types read as Normal. */
+export const DEDUCTION_TYPES = Object.freeze(['Normal', 'Allowable Deduction', 'Withholding Tax', 'MP2']);
+
 const DATE_SET_DEFAULTS = Object.freeze({ effectivityDate: '2026-01-01', startDate: '2026-01-01', periodStart: 'Every Payroll' });
 
 /** What is wrong with the Employee Group filter of an earning or a bonus, in the words shown on the form. */
@@ -182,7 +188,15 @@ const COMPUTATION_BASES = Object.freeze([
 ]);
 
 // De Minimis benefits and their ceilings come from the statutory De Minimis table, never from a number typed on the earning.
-const deMinimisBenefits = () => seedVersion('deMinimis', 2026, 1, true).rows;
+// The Unused Leave Conversion row (Days) belongs to the De Minimis Leave Threshold, not to an earning.
+// They come from the De Minimis version in effect today in Core > Statutory Tables (10 Dec 2026; before, the built-in 2026 rows).
+const deMinimisVersionNow = () => { try { return effectiveVersion('deMinimis', new Date().toISOString().slice(0, 10)); } catch { return null; } };
+const deMinimisBenefits = () => { const version = deMinimisVersionNow() || seedVersion('deMinimis', 2026, 1, true); return (version.rows || []).map(row => migrateDeMinimisRow(row, version.effectiveDate)).filter(row => row.thresholdUnit !== DM_UNIT_DAYS); };
+const deMinimisEffectiveDate = () => { const date = String(deMinimisVersionNow()?.effectiveDate || '2026-01-01'); return `${date.slice(5, 7)}/${date.slice(8, 10)}/${date.slice(0, 4)}`; };
+/** The statutory non-taxable leave days on a date: the Unused Leave Conversion row of the De Minimis version in effect. */
+const statutoryLeaveDays = date => {
+  try { return deMinimisLeaveDays(effectiveVersion('deMinimis', date || new Date().toISOString().slice(0, 10))) ?? 12; } catch { return 12; }
+};
 const deMinimisRule = draft => deMinimisBenefits().find(row => row.benefitName === draft.deMinimisBenefit);
 const pesos = value => `₱ ${Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
 // Threshold Splitting is a percentage (0 to 100) or a peso amount that cannot exceed the Bonus Threshold; it applies to Non-taxable bonuses only.
@@ -200,15 +214,20 @@ const thresholdSplittingProblems = draft => {
 const bonusThresholdValue = () => { const value = effectiveReferenceRow('bonus-ceilings')?.ceiling; return value !== undefined && value !== '' && Number.isFinite(Number(value)) ? Number(value) : undefined; };
 const HIERARCHY_RANKS = Object.freeze(Array.from({ length: 30 }, (_, index) => String(index + 1)));
 
-/** Interest for the whole term: principal × annual rate × months ÷ 12. */
-function loanInterest(draft) {
-  return Math.round(Number(draft.principal || 0) * Number(draft.interest || 0) / 100 * Number(draft.terms || 0) / 12 * 100) / 100;
-}
-
 /** The next free "ERN - 00001" style code for this company: one more than the highest used. */
 function nextEarningCode(companyId) {
   const prefix = 'ERN - ';
   const used = readServiceConfiguration('earnings', companyId)
+    .map(item => String(item.code || ''))
+    .filter(code => code.startsWith(prefix))
+    .map(code => Number(code.slice(prefix.length)) || 0);
+  return `${prefix}${String(Math.max(0, ...used) + 1).padStart(5, '0')}`;
+}
+
+/** The next free "CML - 00001" style Company Loan code for this company, as Earning Configuration numbers ERN (11 Dec 2026). */
+function nextCompanyLoanCode(companyId) {
+  const prefix = 'CML - ';
+  const used = readServiceConfiguration('loans', companyId)
     .map(item => String(item.code || ''))
     .filter(code => code.startsWith(prefix))
     .map(code => Number(code.slice(prefix.length)) || 0);
@@ -225,8 +244,16 @@ function nextBonusCode(companyId) {
   return `${prefix}${String(Math.max(0, ...used) + 1).padStart(4, '0')}`;
 }
 
-/** The bonus types a Bonus Hierarchy can rank, in the order the standard hierarchy starts with. */
-export const BONUS_HIERARCHY_TYPES = ['13th Month Pay', '14th Month Pay', 'Mid-year Bonus', 'Performance Bonus', 'Retention Bonus', 'Signing Bonus', 'Productivity Bonus'];
+/** The next free "DED - 00001" style code for this company, as for earnings and bonuses: one more than the highest used. */
+function nextDeductionCode(companyId) {
+  const prefix = 'DED - ';
+  const used = readServiceConfiguration('deductions', companyId)
+    .map(item => String(item.code || ''))
+    .filter(code => code.startsWith(prefix))
+    .map(code => Number(code.slice(prefix.length)) || 0);
+  return `${prefix}${String(Math.max(0, ...used) + 1).padStart(5, '0')}`;
+}
+
 
 const baseModuleDefinitions = {
   earnings: {
@@ -270,10 +297,10 @@ const baseModuleDefinitions = {
           { key: 'taxability', label: 'Taxability', type: 'select', options: ['Taxable', 'Non-taxable'], required: true, half: true, rowStart: true },
           { key: 'classification', label: 'Non-taxable Classification', type: 'select', searchable: true, half: true, options: draft => EARNING_CLASSIFICATIONS[draft.taxability] || [...EARNING_CLASSIFICATIONS.Taxable, ...EARNING_CLASSIFICATIONS['Non-taxable']], required: true, visible: draft => draft.taxability === 'Non-taxable' },
           { key: 'includedInRate', label: 'Included in computing the daily/hourly rate?', type: 'boolean', required: true, visible: draft => ['De Minimis', 'Other Non-taxable'].includes(draft.classification) },
-          { key: 'deMinimisBenefit', label: 'De Minimis Benefit', type: 'select', options: () => deMinimisBenefits().map(row => row.benefitName), required: true, half: true, visible: draft => draft.classification === 'De Minimis' },
-          { key: 'deMinimisThreshold', label: 'De Minimis Threshold', type: 'readonly', show: draft => (deMinimisRule(draft) ? pesos(deMinimisRule(draft).ceiling) : 'Pick a benefit'), half: true, visible: draft => draft.classification === 'De Minimis' },
+          { key: 'deMinimisBenefit', label: 'De Minimis Benefit', type: 'select', options: draft => [...new Set([...deMinimisBenefits().map(row => row.benefitName), ...(draft?.deMinimisBenefit ? [draft.deMinimisBenefit] : [])])], required: true, half: true, visible: draft => draft.classification === 'De Minimis' },
+          { key: 'deMinimisThreshold', label: 'De Minimis Threshold', type: 'readonly', show: draft => (!deMinimisRule(draft) ? (draft.deMinimisBenefit ? 'Not in the De Minimis version in effect' : 'Pick a benefit') : deMinimisRule(draft).thresholdUnit === DM_UNIT_PERCENT ? `${Number(deMinimisRule(draft).ceiling)}% of minimum wage` : pesos(deMinimisRule(draft).ceiling)), half: true, visible: draft => draft.classification === 'De Minimis' },
           { key: 'deMinimisBasis', label: 'Threshold Basis', type: 'readonly', show: draft => deMinimisRule(draft)?.frequency || '—', half: true, visible: draft => draft.classification === 'De Minimis' },
-          { key: 'deMinimisEffective', label: 'Threshold Effective Date', type: 'readonly', show: () => '01/01/2026', half: true, visible: draft => draft.classification === 'De Minimis' },
+          { key: 'deMinimisEffective', label: 'Threshold Effective Date', type: 'readonly', show: () => deMinimisEffectiveDate(), half: true, visible: draft => draft.classification === 'De Minimis' },
           // Once the De Minimis threshold is used up, the excess is taken off this benefit and paid under the earning chosen here (required).
           { key: 'deMinimisAdjustment', label: 'Adjustment after Threshold', type: 'select', searchable: true, required: true, options: (draft, { companyId } = {}) => [...new Set(readServiceConfiguration('earnings', companyId).filter(item => (item.status || 'Active') === 'Active' && item.taxability === 'Taxable' && item.id !== draft.id && item.name !== draft.name).map(item => item.name).filter(Boolean))], half: true, visible: draft => draft.classification === 'De Minimis' && draft.taxability === 'Non-taxable' },
           // Which earning a "specific earning" Gross Up applies to. The Gross Up policy decides how and for whom.
@@ -341,7 +368,7 @@ const baseModuleDefinitions = {
         // Payment Mode, Frequency and the effectivity, start, end and period dates are not asked for here; a new bonus takes the defaults below (Yearly, in effect from 01/01/2026).
       ] },
       { title: 'Bonus Setup', fields: [
-        { key: 'cappedEarning', label: 'Capped Earning?', type: 'boolean', required: true, half: true },
+        { key: 'cappedEarning', label: 'Capped Bonus?', type: 'boolean', required: true, half: true },
         // The Capped Amount is not set here: it is entered per employee on the Employee Masterfile (Fixed Bonuses).
         { key: 'autoCompute', label: 'Auto-compute?', type: 'boolean', required: true, half: true },
         // Auto-compute opens everything that computes the bonus; they are hidden when it is No.
@@ -412,89 +439,93 @@ const baseModuleDefinitions = {
     defaults: { status: 'Active', rankedItems: '' },
     rows: [['LHY-001', 'Standard', 'Company Loan Hierarchy', { rankedItems: '' }]],
   },
-  bonusHierarchy: {
-    title: 'Bonus Hierarchy',
-    plural: 'bonus hierarchies',
-    description: 'Set up the order in which bonuses use the non-taxable Bonus Threshold. A payroll uses the hierarchy its policy, or the transaction itself, chooses.',
-    table: [['code', 'Hierarchy Code'], ['name', 'Hierarchy Name'], ['rankedBonuses', 'Bonus Order'], ['status', 'Status']],
-    steps: [{ title: 'Hierarchy Details', fields: [
-      { key: 'code', label: 'Hierarchy Code', required: true, half: true }, { key: 'name', label: 'Hierarchy Name', required: true, half: true },
-      { key: 'rankedBonuses', label: 'Bonus Order', type: 'multiselect', variant: 'ranked', noun: 'bonus', options: BONUS_HIERARCHY_TYPES, required: true, hint: 'The first bonus uses the non-taxable Bonus Threshold first. A bonus that is not listed is paid after the ones that are.' },
-      { key: 'status', label: 'Status', type: 'select', options: ['Active', 'Inactive'], required: true, half: true },
-    ] }],
-    defaults: { status: 'Active', rankedBonuses: BONUS_HIERARCHY_TYPES.slice(0, 6).join(', ') },
-    rows: [['BHY-001', 'Standard', 'Bonus Hierarchy', { rankedBonuses: BONUS_HIERARCHY_TYPES.slice(0, 6).join(', ') }]],
-  },
+
   deductions: {
     title: 'Deduction Configuration',
     plural: 'deductions',
-    description: 'Configure fixed or one-time deductions, recurring frequency, payroll basis, net-pay treatment, and accounting setup.',
-    table: [['code', 'Deduction Code'], ['name', 'Deduction Name'], ['type', 'Deduction Type'], ['applicability', 'Employee Group'], ['basis', 'Deduction Basis'], ['status', 'Status']],
-    // Two steps, as designed: the details (with Employee Group and Employee Names as on Earning Configuration), then the accounting setup.
-    // Amounts, tax treatment and net-pay handling are not asked here; a new deduction takes the defaults below and the employee's own deduction holds its figures.
+    description: 'Configure deductions, their type, when they end, whether employees see them, and the accounting setup.',
+    table: [['code', 'Deduction Code'], ['name', 'Deduction Name'], ['type', 'Deduction Type'], ['applicability', 'Employee Group'], ['endBasis', 'Ends On'], ['status', 'Status']],
+    // Three steps (11 Dec 2026): the details (with Employee Group and Employee Names as on Earning Configuration), the
+    // Computation Mapping (Computation Binding, Basis of Computation, Variable Mapping), then the accounting setup (GL
+    // fields, optional) with Status, Hold Date, Effective Status and Remarks. Amounts, tax treatment and net-pay handling
+    // are not asked here; a new deduction takes the defaults below and the employee's own deduction holds its figures.
+    bindingStep: 2,
     steps: [
       { title: 'Deduction Details', fields: [
-        { key: 'code', label: 'Deduction Code', required: true, half: true }, { key: 'name', label: 'Deduction Name', required: true, half: true },
-        { key: 'type', label: 'Deduction Type', type: 'select', options: ['Fixed Deduction', 'One-time Deduction', 'Recurring Deduction', 'Adjustment'], required: true },
+        { key: 'code', label: 'Deduction Code', required: true, half: true, placeholder: 'DED - 00001', suggest: ({ companyId }) => nextDeductionCode(companyId) }, { key: 'name', label: 'Deduction Name', required: true, half: true },
+        { key: 'type', label: 'Deduction Type', type: 'select', options: DEDUCTION_TYPES, required: true },
         { key: 'applicability', label: 'Employee Group', type: 'applicability', variant: 'earning', hideLabel: true, noun: 'deduction' },
-        { key: 'basis', label: 'Deduction Basis', type: 'select', options: ['Fixed Amount', 'Percentage of Basic Pay', 'Percentage of Gross Pay', 'Balance'] },
-        { key: 'partOfNetPay', label: 'Is part of net pay?', type: 'boolean', required: true },
-        { key: 'status', label: 'Status', type: 'radio', options: ['Active', 'Inactive'], required: true },
+        // The deduction ends on its own when the outstanding balance reaches zero, or on the end date in the setup (3 Dec 2026).
+        { key: 'endBasis', label: 'Is Based on Outstanding Balance or End Date', type: 'radio', options: ['Outstanding Balance', 'End Date'], required: true },
+        // Shows the deduction in the employee's 201 record with their entitlements, for HR reference and auditing.
+        { key: 'displayInEmployeeView', label: 'Display in Employee View', type: 'boolean', required: true },
       ] },
       { title: 'Accounting Setup', fields: [
-        { key: 'glBreakdown', label: 'GL Breakdown', type: 'select', options: ['Per Employee', 'Per Department', 'Per Cost Center'], required: true },
-        { key: 'glName', label: 'GL Name', type: 'select', options: ['Payroll Deductions', 'Employee Receivable'], required: true },
-        { key: 'subGlName', label: 'Sub-GL Name', type: 'select', options: ['Company Deductions', 'Other Receivables'], required: true },
+        { key: 'glBreakdown', label: 'GL Breakdown', type: 'select', options: ['Per Employee', 'Per Department', 'Per Cost Center'] },
+        { key: 'glName', label: 'GL Name', type: 'select', options: ['Payroll Deductions', 'Employee Receivable'] },
+        { key: 'subGlName', label: 'Sub-GL Name', type: 'select', options: ['Company Deductions', 'Other Receivables'] },
       ] },
     ],
     validate: draft => employeeGroupProblems(draft, 'deduction'),
     filterCriteria: [
       { key: 'code', label: 'Deduction Code', kind: 'text' },
-      { key: 'applicability', label: 'Employee Group', kind: 'group' }, { key: 'type', label: 'Deduction Type', kind: 'list' }, { key: 'basis', label: 'Deduction Basis', kind: 'list' },
-      { key: 'partOfNetPay', label: 'Is part of net pay?', kind: 'list', options: ['Yes', 'No'] },
+      { key: 'applicability', label: 'Employee Group', kind: 'group' }, { key: 'type', label: 'Deduction Type', kind: 'list', options: DEDUCTION_TYPES },
+      { key: 'endBasis', label: 'Is Based on Outstanding Balance or End Date', kind: 'list', options: ['Outstanding Balance', 'End Date'] },
+      { key: 'displayInEmployeeView', label: 'Display in Employee View', kind: 'list', options: ['Yes', 'No'] },
       { key: 'glBreakdown', label: 'GL Breakdown', kind: 'list' }, { key: 'glName', label: 'GL Name', kind: 'list' }, { key: 'subGlName', label: 'Sub GL Name', kind: 'list' },
       { key: 'status', label: 'Status', kind: 'list', options: ['Active', 'Inactive'] },
     ],
-    // P&A's third step is the Computation Mapping alone: the Basis of Computation and its mapping. A Client Admin sees it only once P&A has bound a formula.
-    finalFields: [],
+    // Shown at the end of the last step, as on Earning Configuration: Status, Hold Date and the Effective Status they add up to.
+    finalFields: [
+      { key: 'status', label: 'Status', type: 'select', options: ['Active', 'Inactive'], required: true, half: true },
+      // The date the deduction goes Inactive on its own and is no longer offered in the system.
+      { key: 'holdDate', label: 'Hold Date', type: 'date', half: true },
+      { key: 'effectiveStatus', label: 'Effective Status', type: 'readonly', half: true, show: draft => effectiveStatusText(draft) },
+      { key: 'remarks', label: 'Remarks', type: 'textarea', placeholder: 'Optional' },
+    ],
     // The number of deductions and the total belong to the employee's own deduction record, not to the company configuration.
-    defaults: { type: 'Fixed Deduction', basis: 'Fixed Amount', amount: '500', paymentMode: 'Semi-monthly', frequency: 'Every Payroll', ...DATE_SET_DEFAULTS, partOfNetPay: 'Yes', tax: 'Post-tax', takeHomeTreatment: 'Partial Deduction', status: 'Active', glBreakdown: 'Per Employee', glName: 'Payroll Deductions', subGlName: 'Company Deductions' },
-    rows: [['DED-001', 'Uniform Deduction', 'Fixed Deduction', { amount: '500', hierarchyPriority: '21' }], ['DED-002', 'Cooperative Dues', 'Recurring Deduction', { amount: '750', hierarchyPriority: '22' }], ['DED-003', 'Cash Advance', 'Recurring Deduction', { amount: '1000', hierarchyPriority: '23' }], ['DED-004', 'Equipment Charge', 'One-time Deduction', { amount: '900', hierarchyPriority: '24' }], ['DED-005', 'Union Dues', 'Recurring Deduction', { amount: '350', hierarchyPriority: '25' }], ['DED-006', 'Health Insurance', 'Recurring Deduction', { amount: '1200', hierarchyPriority: '26' }]],
+    defaults: { type: 'Normal', endBasis: 'Outstanding Balance', displayInEmployeeView: 'No', basis: 'Fixed Amount', amount: '500', paymentMode: 'Semi-monthly', frequency: 'Every Payroll', ...DATE_SET_DEFAULTS, partOfNetPay: 'Yes', tax: 'Post-tax', takeHomeTreatment: 'Partial Deduction', status: 'Active', glBreakdown: 'Per Employee', glName: 'Payroll Deductions', subGlName: 'Company Deductions' },
+    rows: [['DED-001', 'Uniform Deduction', 'Normal', { amount: '500', hierarchyPriority: '21' }], ['DED-002', 'Cooperative Dues', 'Normal', { amount: '750', hierarchyPriority: '22' }], ['DED-003', 'Cash Advance', 'Normal', { amount: '1000', hierarchyPriority: '23' }], ['DED-004', 'Equipment Charge', 'Normal', { amount: '900', endBasis: 'End Date', hierarchyPriority: '24' }], ['DED-005', 'Union Dues', 'Allowable Deduction', { amount: '350', hierarchyPriority: '25' }], ['DED-006', 'Health Insurance', 'Normal', { amount: '1200', displayInEmployeeView: 'Yes', hierarchyPriority: '26' }]],
   },
   loans: {
     title: 'Company Loan',
     plural: 'company loans',
-    description: 'Set up company loan types, principal, interest, amortization, employee coverage, and recurring collection schedules.',
-    table: [['code', 'Code'], ['name', 'Company Loan Name'], ['type', 'Company Loan Type'], ['principal', 'Principal'], ['interest', 'Interest per Annum'], ['terms', 'Terms'], ['amortization', 'Amortization'], ['applicability', 'Employee Group'], ['status', 'Status']],
-    // One step, as designed. Payment mode, frequency, the effectivity, start and period dates, net-pay handling and the interest method are not asked here;
-    // a new loan takes the defaults below and the employee's own loan holds its schedule.
-    steps: [{ title: 'Company Loan Details', fields: [
-      { key: 'code', label: 'Code', required: true },
-      { key: 'name', label: 'Company Loan Name', required: true, half: true },
-      { key: 'type', label: 'Company Loan Type', type: 'select', options: ['Salary Loan', 'Emergency Loan', 'Educational Loan', 'Calamity Loan'], required: true, half: true },
-      { key: 'principal', label: 'Principal', type: 'number', required: true, half: true }, { key: 'interest', label: 'Interest Rate per Annum (%)', type: 'number', required: true, half: true },
-      { key: 'terms', label: 'Terms', type: 'number', required: true, hint: 'Number of terms, in months.' },
-      { key: 'interestAmount', label: 'Interest Amount', type: 'readonly', half: true, show: draft => `₱ ${Number(draft.interestAmount || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` },
-      { key: 'amortization', label: 'Amortization', type: 'number', required: true, half: true },
-      { key: 'applicability', label: 'Employee Group', type: 'applicability', variant: 'earning', hideLabel: true, noun: 'company loan' },
-      { key: 'status', label: 'Status', type: 'select', options: ['Active', 'Inactive'], required: true },
-    ] }],
+    description: 'Set up company loan types, employee coverage, the formula that computes them, and the accounting setup.',
+    table: [['code', 'Code'], ['name', 'Company Loan Name'], ['type', 'Company Loan Type'], ['applicability', 'Employee Group'], ['status', 'Status']],
+    // Three steps (11 Dec 2026): the details; the Computation Mapping (Computation Binding, Basis of Computation, Variable
+    // Mapping); the accounting setup (GL fields, optional) with Status, Hold Date and Effective Status, as on Earning
+    // Configuration. Principal, interest, terms and amortization are the employee's own (Employee Masterfile > Loans).
+    bindingStep: 2,
+    steps: [
+      { title: 'Company Loan Details', fields: [
+        { key: 'code', label: 'Company Loan Code', required: true, half: true, placeholder: 'CML - 00001', suggest: ({ companyId }) => nextCompanyLoanCode(companyId) },
+        { key: 'name', label: 'Company Loan Name', required: true, half: true },
+        { key: 'type', label: 'Company Loan Type', type: 'select', options: ['Salary Loan', 'Emergency Loan', 'Educational Loan', 'Calamity Loan'], required: true },
+        { key: 'applicability', label: 'Employee Group', type: 'applicability', variant: 'earning', hideLabel: true, noun: 'company loan' },
+      ] },
+      { title: 'Accounting Setup', fields: [
+        { key: 'glBreakdown', label: 'GL Breakdown', type: 'select', options: ['Per Employee', 'Per Department', 'Per Cost Center'] },
+        { key: 'glName', label: 'GL Name', type: 'select', options: ['Loans Receivable', 'Employee Receivable'] },
+        { key: 'subGlName', label: 'Sub-GL Name', type: 'select', options: ['Company Loans', 'Other Receivables'] },
+      ] },
+    ],
     validate: draft => employeeGroupProblems(draft, 'company loan'),
     filterCriteria: [
-      { key: 'code', label: 'Code', kind: 'text' }, { key: 'type', label: 'Company Loan Type', kind: 'list' }, { key: 'principal', label: 'Principal', kind: 'text' },
-      { key: 'interest', label: 'Interest per Annum', kind: 'text' }, { key: 'terms', label: 'Terms', kind: 'text' }, { key: 'amortization', label: 'Amortization', kind: 'text' },
-      { key: 'applicability', label: 'Employee Group', kind: 'group' }, { key: 'status', label: 'Status', kind: 'list', options: ['Active', 'Inactive'] },
+      { key: 'code', label: 'Code', kind: 'text' }, { key: 'type', label: 'Company Loan Type', kind: 'list' },
+      { key: 'applicability', label: 'Employee Group', kind: 'group' },
+      { key: 'glBreakdown', label: 'GL Breakdown', kind: 'list' }, { key: 'glName', label: 'GL Name', kind: 'list' }, { key: 'subGlName', label: 'Sub GL Name', kind: 'list' },
+      { key: 'status', label: 'Status', kind: 'list', options: ['Active', 'Inactive'] },
     ],
-    // Interest Amount fills in from the principal, the annual rate and the term.
-    // Amortization fills in as (principal + interest) ÷ terms; it can still be changed.
-    derive: (draft, key) => {
-      if (!['principal', 'interest', 'terms'].includes(key)) return null;
-      const interestAmount = loanInterest(draft);
-      const terms = Number(draft.terms || 0);
-      return { interestAmount: String(interestAmount), ...(terms > 0 ? { amortization: String(Math.round((Number(draft.principal || 0) + Number(interestAmount || 0)) / terms * 100) / 100) } : {}) };
-    },
-    defaults: { type: 'Salary Loan', principal: '100000', interest: '5', terms: '12', interestAmount: '5000', amortization: '8750', paymentMode: 'Monthly', frequency: 'Every Payroll', ...DATE_SET_DEFAULTS, balanceHandling: 'Partial Deduction', interestMethod: 'Simple', status: 'Active' },
-    rows: [['CL-001', 'Employee Salary Loan', 'Salary Loan', { principal: '30000', interestAmount: '1500', amortization: '2500', hierarchyPriority: '11' }], ['CL-002', 'Emergency Assistance', 'Emergency Loan', { principal: '15000', interestAmount: '750', amortization: '1500', hierarchyPriority: '12' }], ['CL-003', 'School Support Loan', 'Educational Loan', { principal: '18000', interestAmount: '900', amortization: '1500', hierarchyPriority: '13' }], ['CL-004', 'Calamity Assistance', 'Calamity Loan', { principal: '12000', interestAmount: '600', amortization: '1000', hierarchyPriority: '14' }]],
+    finalFields: [
+      { key: 'status', label: 'Status', type: 'select', options: ['Active', 'Inactive'], required: true, half: true },
+      // The date the company loan goes Inactive on its own and is no longer offered in the system.
+      { key: 'holdDate', label: 'Hold Date', type: 'date', half: true },
+      { key: 'effectiveStatus', label: 'Effective Status', type: 'readonly', half: true, show: draft => effectiveStatusText(draft) },
+      // Kept on the record and written to the audit trail as the reason of the change (11 Dec 2026).
+      { key: 'remarks', label: 'Remarks', type: 'textarea', placeholder: 'Optional' },
+    ],
+    defaults: { type: 'Salary Loan', glBreakdown: 'Per Employee', glName: 'Loans Receivable', subGlName: 'Company Loans', paymentMode: 'Monthly', frequency: 'Every Payroll', ...DATE_SET_DEFAULTS, balanceHandling: 'Partial Deduction', interestMethod: 'Simple', status: 'Active' },
+    rows: [['CML - 00001', 'Employee Salary Loan', 'Salary Loan', { hierarchyPriority: '11' }], ['CML - 00002', 'Emergency Assistance', 'Emergency Loan', { hierarchyPriority: '12' }], ['CML - 00003', 'School Support Loan', 'Educational Loan', { hierarchyPriority: '13' }], ['CML - 00004', 'Calamity Assistance', 'Calamity Loan', { hierarchyPriority: '14' }]],
   },
   allowances: {
     title: 'Variable Allowance Configuration',
@@ -603,6 +634,27 @@ const baseModuleDefinitions = {
     defaults: { type: 'Vacation Leave', frequency: 'Annually', effectiveDate: '2026-01-01', status: 'Active', accrualRate: '15', minimumCredits: '0', maximumCredits: '15', carryover: 'Capped balance', carryoverCap: '5', forfeiture: 'At year end', cashConvertible: 'Yes', conversionBasis: 'Daily Basic Pay', taxTreatment: 'Per statutory reference' },
     rows: [['LV-001', 'Vacation Leave', 'Vacation Leave'], ['LV-002', 'Sick Leave', 'Sick Leave'], ['LV-003', 'Emergency Leave', 'Emergency Leave'], ['LV-004', 'Service Incentive Leave', 'Service Incentive Leave']],
   },
+  // 10 Dec 2026: the days of converted unused leave that stay non-taxable (De Minimis), per company, by effective date.
+  leaveThreshold: {
+    title: 'De Minimis Leave Threshold',
+    plural: 'leave thresholds',
+    description: 'Set how many days of converted unused leave stay non-taxable in a year (De Minimis). Payroll uses the active threshold in effect on the period end; days over it are paid as taxable.',
+    table: [['code', 'Threshold Code'], ['name', 'Threshold Name'], ['days', 'Non-taxable Leave Days'], ['type', 'Threshold Basis'], ['effectiveDate', 'Effective Date'], ['status', 'Status']],
+    steps: [{ title: 'Leave Threshold Details', fields: [
+      { key: 'code', label: 'Threshold Code', required: true, half: true }, { key: 'name', label: 'Threshold Name', required: true, half: true },
+      // Linked to Core > Statutory Tables > De Minimis (10 Dec 2026): the benefit and its statutory days are shown read-only.
+      { key: 'deMinimisBenefit', label: 'De Minimis Benefit', type: 'readonly', show: () => DM_LEAVE_NAME, half: true },
+      { key: 'statutoryDays', label: 'Statutory Days', type: 'readonly', half: true,
+        show: draft => { const days = statutoryLeaveDays(draft.effectiveDate); return Number(draft.days) > days ? `${days} days a year. Non-taxable Leave Days is above it; check that the excess days can stay non-taxable.` : `${days} days a year (De Minimis statutory table)`; } },
+      { key: 'days', label: 'Non-taxable Leave Days', type: 'number', required: true, half: true, hint: 'Days of converted unused leave that stay non-taxable in a year. Starts from the Statutory Days.' },
+      { key: 'type', label: 'Threshold Basis', type: 'select', options: ['Annual'], required: true, half: true },
+      { key: 'effectiveDate', label: 'Effective Date', type: 'date', required: true, half: true }, { key: 'status', label: 'Status', type: 'select', options: ['Active', 'Inactive'], required: true, half: true },
+      { key: 'remarks', label: 'Remarks', type: 'textarea', placeholder: 'Optional' },
+    ] }],
+    validate: draft => (draft.days !== '' && draft.days !== undefined && (!Number.isFinite(Number(draft.days)) || Number(draft.days) < 0 || Number(draft.days) > 365) ? ['Non-taxable Leave Days must be from 0 to 365.'] : []),
+    defaults: { get days() { return String(statutoryLeaveDays()); }, type: 'Annual', effectiveDate: '2026-01-01', status: 'Active', remarks: '' },
+    rows: [['DLT-001', 'Unused Leave Conversion', 'Annual']],
+  },
   payrollControls: {
     title: 'Payroll Control Configuration',
     plural: 'payroll controls',
@@ -659,12 +711,7 @@ export function bindableConfigFields(def) {
 function withComputationBinding(moduleKey, def) {
   if (!isBindableModule(moduleKey)) return def;
   const definition = BINDABLE_MODULES[moduleKey];
-  return {
-    ...def,
-    bindable: true,
-    steps: [...def.steps, {
-      title: 'Status & Other Settings',
-      fields: [
+  const bindingFields = [
         // Always shown, to every role: whether P&A has bound a formula to this record yet.
         { key: 'bindingStatus', label: 'Computation Binding', type: 'readonly', show: draft => (String(draft.computationCode || '').trim()
           ? `Bound to ${String(draft.computationCode).trim()}`
@@ -678,8 +725,23 @@ function withComputationBinding(moduleKey, def) {
           visible: def.computationVisible,
         },
         { key: 'computationBindings', label: def.mappingLabel || 'Variable Mapping', type: 'bindings', moduleKey, visible: def.bindingsVisible || def.computationVisible },
-        ...(def.finalFields || []),
-      ],
+  ];
+  // Deductions and Company Loans (11 Dec 2026): the mapping is Step 2 and the last step (Accounting Setup) ends with Status.
+  if (def.bindingStep === 2) {
+    const [first, ...rest] = def.steps;
+    const last = rest[rest.length - 1];
+    return {
+      ...def,
+      bindable: true,
+      steps: [first, { title: 'Computation Mapping', fields: bindingFields }, ...rest.slice(0, -1), { ...last, fields: [...last.fields, ...(def.finalFields || [])] }],
+    };
+  }
+  return {
+    ...def,
+    bindable: true,
+    steps: [...def.steps, {
+      title: 'Status & Other Settings',
+      fields: [...bindingFields, ...(def.finalFields || [])],
     }],
   };
 }
@@ -689,6 +751,14 @@ baseModuleDefinitions.deductionHierarchy.rows[0][3].rankedItems = baseModuleDefi
 baseModuleDefinitions.loanHierarchy.rows[0][3].rankedItems = baseModuleDefinitions.loans.rows.map(row => row[1]).join(', ');
 const moduleDefinitions = Object.fromEntries(
   Object.entries(baseModuleDefinitions).map(([key, def]) => [key, withComputationBinding(key, def)]));
+
+/**
+ * Computational Basis › Variables (16 Dec 2026): the number fields of each kind of pay item, for a variable whose number
+ * comes from "The pay item it is used on". Read only; the pay item setups themselves are unchanged.
+ */
+export function payItemNumberFields() {
+  return MAPPING_GATED_MODULES.map(moduleKey => ({ moduleKey, label: moduleDefinitions[moduleKey]?.title || moduleKey, fields: moduleDefinitions[moduleKey] ? bindableConfigFields(moduleDefinitions[moduleKey]) : [] }));
+}
 
 /**
  * Configuration fields that decide *how* payroll computes rather than a value
@@ -739,7 +809,8 @@ export function clientMayEditRecord(moduleKey, def, record, library = []) {
   const computation = code ? library.find(item => item.code === code) : null;
   if (!computation) return false;
   const bindings = normalizeBindings(record, library, bindableConfigFields(def));
-  return bindableTokens(code, library).some(token => bindings[token]?.kind === 'fixed' && computation.parameters?.[token]?.clientEditable);
+  // 17 Dec 2026: every value P&A mapped as a fixed value is the client's to change (within its range, when the formula gives one).
+  return bindableTokens(code, library).some(token => bindings[token]?.kind === 'fixed');
 }
 
 /**
@@ -795,14 +866,16 @@ const serviceTabs = Object.freeze({
   ],
   Payroll: [
     { key: 'computations', short: 'Computational Basis', detail: 'Standard formulas, client assignments, test calculations and reference tables' },
+    // 11 Dec 2026: Policy Engines moved out of Computational Basis to their own card; real Atlas role access stops at the Payroll tab.
+    { key: 'policies', short: 'Policy Engines', detail: 'Take-Home Pay, Retirement, Gross Up and Final Pay rules: approved values, versions and test scenarios' },
     { key: 'earnings', short: 'Earning Configuration', detail: 'Earning types, taxability, computation and GL setup' },
     { key: 'bonuses', short: 'Bonus Configuration', detail: 'Bonus schedules, non-taxable thresholds and GL setup' },
-    { key: 'bonusHierarchy', short: 'Bonus Hierarchy', detail: 'Named bonus orders that decide which bonus uses the non-taxable threshold first' },
     { key: 'deductions', short: 'Deduction Configuration', detail: 'Deduction basis, recurring schedules and GL setup' },
     { key: 'deductionHierarchy', short: 'Deduction Hierarchy', detail: 'Named deduction orders that decide what is collected first when net pay is short' },
-    { key: 'loans', short: 'Company Loan Configuration', detail: 'Principal, interest, terms, amortization and balances' },
+    { key: 'loans', short: 'Company Loan Configuration', detail: 'Company loan types, coverage, formula and accounting setup' },
     { key: 'loanHierarchy', short: 'Company Loan Hierarchy', detail: 'Named company loan orders that decide what is collected first when net pay is short' },
     { key: 'governmentLoans', short: 'Government Loans', detail: 'SSS and HDMF loan references, collection schedules and priority' },
+    { key: 'leaveThreshold', short: 'De Minimis Leave Threshold', detail: 'Days of converted unused leave that stay non-taxable each year' },
     { key: 'payrollControls', short: 'Payroll Controls', detail: 'Calendars, currencies, deduction order, approvals and payslips' },
   ],
 });
@@ -854,7 +927,8 @@ const effectiveStatusText = draft => (draft.holdDate
   : (draft.status || 'Active'));
 
 /** The seeded Standard of each hierarchy kind. It is required: it cannot be deleted or made inactive, so a company always has one. */
-export const STANDARD_HIERARCHY_CODES = Object.freeze({ bonusHierarchy: 'BHY-001', deductionHierarchy: 'DHY-001', loanHierarchy: 'LHY-001' });
+// The Bonus Hierarchy page was removed on 11 Dec 2026; bonuses go oldest first unless a payroll transaction reorders them.
+export const STANDARD_HIERARCHY_CODES = Object.freeze({ deductionHierarchy: 'DHY-001', loanHierarchy: 'LHY-001' });
 export const isStandardHierarchy = (moduleKey, record) => Boolean(STANDARD_HIERARCHY_CODES[moduleKey]) && record?.code === STANDARD_HIERARCHY_CODES[moduleKey];
 
 /**
@@ -890,32 +964,9 @@ export function readServiceConfiguration(moduleKey, companyId = readActiveCompan
   return ['earnings', 'bonuses', 'deductions'].includes(moduleKey) ? rows.map(heldByDate) : rows;
 }
 
-/**
- * Before the Bonus Hierarchies had their own page their order lived in two Reference Tables.
- * A company that had ranked bonuses there keeps that order: it becomes its hierarchies the first
- * time they are read, and only while nothing has been saved for the new page.
- */
-function migrateBonusHierarchies(companyId) {
-  try {
-    const key = serviceStorageKey('bonusHierarchy', companyId);
-    if (localStorage.getItem(key) !== null) return;
-    const tables = JSON.parse(localStorage.getItem('atlas-reference-tables-v4') || localStorage.getItem('atlas-reference-tables-v3') || '[]');
-    const order = tables.find(table => table.id === 'bonus-ceiling-order')?.rows || [];
-    if (!order.length) return;
-    const names = (tables.find(table => table.id === 'bonus-hierarchies')?.rows || []).map(row => row.name).filter(Boolean);
-    const groups = [...new Set([...(names.length ? names : ['Standard']), ...order.map(row => row.hierarchy || 'Standard')])];
-    const rows = groups.map((name, index) => ({
-      id: index + 1, companyId, code: `BHY-${String(index + 1).padStart(3, '0')}`, name, type: 'Bonus Hierarchy', status: 'Active',
-      rankedBonuses: order.filter(row => (row.hierarchy || 'Standard') === name && (row.status || 'Active') === 'Active').sort((left, right) => Number(left.priority) - Number(right.priority)).map(row => row.name).join(', '),
-    }));
-    localStorage.setItem(key, JSON.stringify(rows));
-  } catch { /* nothing to carry over */ }
-}
-
 function readSavedServiceConfiguration(moduleKey, companyId) {
   const def = moduleDefinitions[moduleKey];
   if (!def) return [];
-  if (moduleKey === 'bonusHierarchy') migrateBonusHierarchies(companyId);
   try {
     const scoped = JSON.parse(localStorage.getItem(serviceStorageKey(moduleKey, companyId)));
     const legacy = companyId === defaultCompanyRecord.companyId
@@ -929,7 +980,8 @@ function readSavedServiceConfiguration(moduleKey, companyId) {
     const seedCodes = new Set(seeded.map(record => record.code));
     // Records saved before Payment Mode existed are moved onto the payment mode and frequency pair.
     const scheduled = record => (usesSchedule(def) ? migrateSchedule(record) : record);
-    return [...reconciled, ...saved.filter(record => !seedCodes.has(record.code)).map(record => withApplicability({ ...def.defaults, ...record }, companyId))].map(scheduled);
+    const deductionFields = record => (moduleKey === 'deductions' ? { endBasis: 'Outstanding Balance', displayInEmployeeView: 'No', ...record, type: DEDUCTION_TYPES.includes(record.type) ? record.type : 'Normal' } : record);
+    return [...reconciled, ...saved.filter(record => !seedCodes.has(record.code)).map(record => withApplicability({ ...def.defaults, ...record }, companyId))].map(scheduled).map(deductionFields);
   } catch { return initialRows(def).map(record => ({ ...record, companyId })); }
 }
 
@@ -1146,7 +1198,7 @@ function BindingRow({ token, binding, entry, definition = null, rangeProblem = '
     </td>
     <td>
       <select value={binding.kind} onChange={event => set({ kind: event.target.value })} aria-label={`Source for ${token}`}>
-        {BINDING_KINDS.map(item => <option
+        {BINDING_KINDS.filter(item => item.kind !== 'reference' || binding.kind === 'reference').map(item => <option
           key={item.kind}
           value={item.kind}
           disabled={item.kind === 'runtime' && !isEngineSupplied(token)}
@@ -1330,7 +1382,8 @@ function ParameterValuesField({ value, onChange, draft, def, catalog }) {
             const field = fieldMap[token];
             const binding = bindings[token] || {};
             const definition = computation.parameters?.[token] || null;
-            const editable = Boolean(definition?.clientEditable) && binding.kind === 'fixed';
+            // 17 Dec 2026: a Client Admin may change any value mapped as a fixed value; a range the formula gives still applies.
+            const editable = binding.kind === 'fixed';
             const problem = editable ? parameterValueProblem(token, definition, numericFromText(binding.value)) : '';
             const unit = parameterUnit(token);
             const shown = binding.kind === 'fixed' ? formatParameterValue(token, numericFromText(binding.value))
@@ -1340,7 +1393,7 @@ function ParameterValuesField({ value, onChange, draft, def, catalog }) {
             const source = binding.kind === 'runtime' ? `Payroll · ${field?.owner || 'runtime'}`
               : binding.kind === 'config' ? `This pay item › ${labelOf(binding.field)}${definition?.clientEditable ? ' — change it on that field' : ''}`
                 : binding.kind === 'reference' ? `${binding.referenceCode || '—'} · ${binding.entryKey || '—'} — maintained in Computational Basis › Reference sources`
-                  : editable ? 'This pay item — you may change it within the range' : 'Set by P&A';
+                  : editable ? (definition ? 'Fixed value on this pay item — you may change it within the range' : 'Fixed value on this pay item — you may change it') : 'Set by P&A';
             return <tr key={token} className={problem ? 'mapping-problem' : ''}>
               <td><code>{`{{${token}}}`}</code><small className="block-caption">{field?.label || token}</small></td>
               <td>{definition ? describeParameterRange(token, definition) : '—'}</td>
@@ -1360,7 +1413,7 @@ function ParameterValuesField({ value, onChange, draft, def, catalog }) {
         </tbody>
       </table>
     </div>
-    <p className="field-hint">You can change a value that shows a range, inside that range. The formula itself, and where each value comes from, are set by P&amp;A.</p>
+    <p className="field-hint">You can change a fixed value, inside its range when one is shown. The formula itself, and where each value comes from, are set by P&amp;A.</p>
   </div>;
 }
 
@@ -1418,7 +1471,7 @@ const TEXT_CATEGORIES = Object.freeze(['Tenure', 'Home Address City / Municipali
  * It reads and writes the same applicability scope every other configuration uses; `groups` and `hired` are what payroll
  * enforces, `filters` is every pick as the screen shows it, and `extra` holds the ones payroll has no employee data for yet.
  */
-function EarningAssignmentField({ value, onChange, noun = 'earning' }) {
+export function EarningAssignmentField({ value, onChange, noun = 'earning' }) {
   const scope = normalizeScope(value);
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
@@ -1517,19 +1570,13 @@ function ChipMultiSelect({ options, value, onChange }) {
   </div>;
 }
 
-/** The bonuses of a Bonus Hierarchy in order: the number is the rank, and the arrows move a bonus up or down. */
+/** The items of a hierarchy in order: the number is the rank; drag a row to move it (Alt + arrow keys also work). */
 function RankedChipSelect({ options, value, onChange, noun = 'bonus' }) {
   const picked = String(value || '').split(',').map(item => item.trim()).filter(Boolean);
   const save = next => onChange(next.join(', '));
-  const move = (index, step) => { const next = [...picked]; const target = index + step; if (target < 0 || target >= next.length) return; [next[index], next[target]] = [next[target], next[index]]; save(next); };
   const remaining = options.filter(option => !picked.includes(option));
   return <div className="ranked-bonus-list">
-    {picked.length > 0 && <ol className="ranked-bonus-rows">{picked.map((name, index) => <li key={name}>
-      <span className="ranked-bonus-rank">{index + 1}</span><span className="ranked-bonus-name">{name}</span>
-      <button type="button" onClick={() => move(index, -1)} disabled={index === 0} aria-label={`Move ${name} up`}>↑</button>
-      <button type="button" onClick={() => move(index, 1)} disabled={index === picked.length - 1} aria-label={`Move ${name} down`}>↓</button>
-      <button type="button" onClick={() => save(picked.filter(item => item !== name))} aria-label={`Remove ${name}`}>×</button>
-    </li>)}</ol>}
+    {picked.length > 0 && <DraggableOrder items={picked} onChange={save} onRemove={name => save(picked.filter(item => item !== name))} label={`${noun[0].toUpperCase()}${noun.slice(1)} order`} />}
     <select value="" aria-label={`Add a ${noun} to the order`} onChange={event => { if (event.target.value) save([...picked, event.target.value]); }}>
       <option value="">{!remaining.length ? (options.length ? `Every ${noun} is ranked` : `No ${noun} has been set up yet`) : picked.length ? `Add the next ${noun}…` : 'Please select'}</option>
       {remaining.map(option => <option key={option} value={option}>{option}</option>)}
@@ -1668,7 +1715,7 @@ function ConfigurationForm({ def, moduleKey, record, companyId, clientView = fal
     const saved = editing
       ? { ...withThreshold, computationBindings: withDatedValues(record.computationBindings, draft.computationBindings, changeEffective) }
       : withThreshold;
-    onSave(saved, { changes: pendingChanges, reason: ['bonuses', 'earnings', 'deductions'].includes(moduleKey) ? String(draft.remarks || '').trim() : changeReason.trim(), effectiveDate: changeEffective });
+    onSave(saved, { changes: pendingChanges, reason: ['bonuses', 'earnings', 'deductions', 'loans'].includes(moduleKey) ? String(draft.remarks || '').trim() : changeReason.trim(), effectiveDate: changeEffective });
   };
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
@@ -1698,7 +1745,7 @@ function ConfigurationForm({ def, moduleKey, record, companyId, clientView = fal
             </div>
             {lastStep && editing && <div className="change-details">
               {!['earnings', 'bonuses'].includes(moduleKey) && <label>Change effective from<DateInput value={changeEffective} onChange={value => setChangeEffective(value)} /></label>}
-              {!['bonuses', 'earnings', 'deductions'].includes(moduleKey) && <label className="change-remarks">Remarks<textarea rows={3} value={changeReason} onChange={event => { setError(''); setChangeReason(event.target.value); }} placeholder="Optional" /></label>}
+              {!['bonuses', 'earnings', 'deductions', 'loans'].includes(moduleKey) && <label className="change-remarks">Remarks<textarea rows={3} value={changeReason} onChange={event => { setError(''); setChangeReason(event.target.value); }} placeholder="Optional" /></label>}
               <p className="field-hint">{pendingChanges.length
                 ? `${pendingChanges.length} ${pendingChanges.length === 1 ? 'change' : 'changes'} will be recorded with your name, the value before and after, and this effective date. A changed formula value applies to payrolls paid from this date; earlier payrolls keep the value they used.`
                 : 'Nothing has changed yet.'}</p>
@@ -1804,7 +1851,7 @@ function matchesCriterion(record, criterion, value) {
 }
 
 /** The Filter Table of an earning or a bonus: one collapsible row for each criterion, applied together. */
-function FilterTableDialog({ def, filters, onApply, onClose }) {
+export function FilterTableDialog({ def, filters, onApply, onClose }) {
   const [draft, setDraft] = useState(filters);
   const [open, setOpen] = useState('');
   const set = (key, value) => setDraft(previous => ({ ...previous, [key]: value }));
@@ -2116,8 +2163,19 @@ export function ComputationMappingSettings({ companyId = readActiveCompanyId(), 
   const def = moduleDefinitions[moduleKey];
   const catalog = useBindingCatalog(companyId);
   const configFields = useMemo(() => bindableConfigFields(def), [def]);
+  // Search and Filter (17 Dec 2026), as on Earning Configuration.
+  const [query, setQuery] = useState('');
+  const [filters, setFilters] = useState({});
+  const criteria = [
+    { key: 'code', label: 'Code', kind: 'text', get: record => `${record.code} ${record.name}` },
+    { key: 'mapped', label: 'Computation Mapping', kind: 'list', options: ['Mapped', 'Not mapped'], get: record => (record.computationCode ? 'Mapped' : 'Not mapped') },
+    { key: 'computationCode', label: 'Formula', kind: 'list', options: [...new Set(records.map(record => record.computationCode).filter(Boolean))].sort() },
+    { key: 'fixed', label: 'Has a fixed value', kind: 'list', options: ['Yes', 'No'], get: record => (Object.values(record.computationBindings || record.bindings || {}).some(binding => binding?.kind === 'fixed') ? 'Yes' : 'No') },
+    { key: 'status', label: 'Status', kind: 'list', options: ['Active', 'Inactive'], get: record => record.status || 'Active' },
+  ];
+  const shownRecords = applyFilters(records.filter(record => `${record.code} ${record.name} ${record.computationCode || ''}`.toLowerCase().includes(query.trim().toLowerCase())), criteria, filters);
 
-  useEffect(() => { setRecords(readServiceConfiguration(moduleKey, companyId)); }, [moduleKey, companyId]);
+  useEffect(() => { setRecords(readServiceConfiguration(moduleKey, companyId)); setFilters({}); }, [moduleKey, companyId]);
 
   const open = record => { setEditing(record); setDraft({ ...record }); setError(''); };
   const close = () => { setEditing(null); setDraft(null); setError(''); };
@@ -2148,20 +2206,24 @@ export function ComputationMappingSettings({ companyId = readActiveCompanyId(), 
   const update = (key, value) => { setError(''); setDraft(previous => ({ ...previous, [key]: value })); };
 
   return <>
-    <div className="library-notice"><Lock weight="duotone" /><span><strong>Computation Mapping.</strong> Choose the formula each pay item uses and where each variable gets its value. A Client Admin can edit a pay item only when its mapping has fixed parameters marked client-editable.</span></div>
+    <div className="library-notice"><Lock weight="duotone" /><span><strong>Computation Mapping.</strong> Choose the formula each pay item uses and where each variable gets its value. A Client Admin can change a value mapped as a fixed value; the rest of the mapping is P&amp;A's.</span></div>
     <div className="basis-tabs" role="tablist">
       {MAPPING_GATED_MODULES.map(key => <button key={key} type="button" className={moduleKey === key ? 'active' : ''} onClick={() => setModuleKey(key)}>{moduleDefinitions[key].plural}</button>)}
+    </div>
+    <div className="config-toolbar basis-toolbar">
+      <div className="search-box"><input value={query} onChange={event => setQuery(event.target.value)} placeholder={`Search ${def.plural}...`} aria-label={`Search ${def.plural}`} /><MagnifyingGlass /></div>
+      <FilterControl criteria={criteria} filters={filters} setFilters={setFilters} />
     </div>
     <div className="table-card config-table-card">
       <table className="config-table">
         <thead><tr><th>Code</th><th>Name</th><th>Computation Mapping</th><th>Action</th></tr></thead>
-        <tbody>{records.length ? records.map(record => <tr key={record.id}>
+        <tbody>{shownRecords.length ? shownRecords.map(record => <tr key={record.id}>
           <td>{record.code}</td><td>{record.name}</td>
           <td>{record.computationCode
             ? <span className="binding-chip" title={bindingSummary(record, catalog.library)}><Function weight="duotone" />{record.computationCode}</span>
             : <span className="binding-chip none"><LinkBreak />Not mapped</span>}</td>
           <td><div className="row-actions always"><button onClick={() => open(record)} aria-label={`Edit mapping for ${record.code}`}><PencilSimple /></button></div></td>
-        </tr>) : <tr><td colSpan={4}><div className="empty-state"><h3>No {def.plural} yet</h3></div></td></tr>}</tbody>
+        </tr>) : <tr><td colSpan={4}><div className="empty-state"><h3>{records.length ? `No ${def.plural} match the search or filter` : `No ${def.plural} yet`}</h3></div></td></tr>}</tbody>
       </table>
     </div>
     {draft && <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) close(); }}>

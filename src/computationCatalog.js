@@ -48,19 +48,22 @@ const fieldCatalog = [
   ['monthly_basic', 'Monthly basic pay', 30000, 'Employee Masterfile', 'Currency', '₱', 'Effective on payout date', 'Required — block payroll'],
   ['factor_days', 'Factor days', 261, 'Company Configuration', 'Decimal', 'days per year', 'Static — configured', 'Use default'],
   ['work_hours', 'Hours per workday', 8, 'Company Configuration', 'Decimal', 'hours', 'Static — configured', 'Use default'],
-  ['ecola_amount', 'ECOLA amount', 30, 'Reference Source', 'Currency', '₱ per day', 'Effective on payout date', 'Treat as zero'],
+  ['ecola_amount', 'ECOLA amount', 30, 'Statutory Reference', 'Currency', '₱ per day', 'Effective on payout date', 'Treat as zero'],
   ['basic_pay_adjustment', 'Effective basic pay adjustment', 2500, 'Employee Masterfile', 'Currency', '₱', 'Per payroll cutoff', 'Treat as zero'],
+  ['old_daily_rate', 'Daily rate before the basic pay change', 1379.31, 'Employee Masterfile', 'Currency', '₱', 'Effective at period start', 'Required — block payroll'],
+  ['new_daily_rate', 'Daily rate after the basic pay change', 1494.25, 'Employee Masterfile', 'Currency', '₱', 'Effective on the new effectivity date', 'Required — block payroll'],
+  ['working_days', 'Working days from the new effectivity date to the period end', 5, 'Payroll Transaction', 'Decimal', 'days', 'Computed in this run', 'Treat as zero'],
   ['days_worked', 'Days worked', 20, 'Timekeeping', 'Decimal', 'days', 'Per timekeeping cutoff', 'Required — block payroll'],
   ['absent_days', 'Absent days', 1, 'Timekeeping', 'Decimal', 'days', 'Per timekeeping cutoff', 'Treat as zero'],
   ['late_minutes', 'Late minutes', 25, 'Timekeeping', 'Integer', 'minutes', 'Per timekeeping cutoff', 'Treat as zero'],
   ['undertime_minutes', 'Undertime minutes', 40, 'Timekeeping', 'Integer', 'minutes', 'Per timekeeping cutoff', 'Treat as zero'],
   ['ot_hours', 'Overtime hours', 6, 'Timekeeping', 'Decimal', 'hours', 'Per timekeeping cutoff', 'Treat as zero'],
   ['night_hours', 'Night differential hours', 6, 'Timekeeping', 'Decimal', 'hours', 'Per timekeeping cutoff', 'Treat as zero'],
-  ['ot_rate', 'Overtime multiplier', 1.25, 'Reference Source', 'Rate', 'multiplier', 'Effective on payout date', 'Use default'],
+  ['ot_rate', 'Overtime multiplier', 1.25, 'Company Configuration', 'Rate', 'multiplier', 'Effective on payout date', 'Use default'],
   ['night_diff_rate', 'Night differential rate', 0.1, 'Company Configuration', 'Rate', 'decimal rate', 'Effective on payout date', 'Use default'],
   ['commission_rate', 'Commission rate', 0.05, 'Company Configuration', 'Rate', 'decimal rate', 'Effective on payout date', 'Use default'],
   ['holiday_hours', 'Holiday hours', 8, 'Timekeeping', 'Decimal', 'hours', 'Per timekeeping cutoff', 'Treat as zero'],
-  ['holiday_rate', 'Holiday multiplier', 2, 'Reference Source', 'Rate', 'multiplier', 'Effective on payout date', 'Use default'],
+  ['holiday_rate', 'Holiday multiplier', 2, 'Company Configuration', 'Rate', 'multiplier', 'Effective on payout date', 'Use default'],
   ['allowance_units', 'Allowance units', 20, 'Payroll Transaction', 'Decimal', 'units', 'Per payroll cutoff', 'Treat as zero'],
   ['allowance_unit_rate', 'Allowance unit rate', 150, 'Employee Masterfile', 'Currency', '₱ per unit', 'Effective on payout date', 'Required — block payroll'],
   ['taxable_earnings', 'Taxable earnings', 4500, 'Payroll Transaction', 'Currency', '₱', 'Computed in this run', 'Treat as zero'],
@@ -79,7 +82,7 @@ const fieldCatalog = [
   ['philhealth_ceiling', 'PhilHealth compensation ceiling', 100000, 'Statutory Reference', 'Currency', '₱', 'Effective on payout date', 'Required — block payroll'],
   ['hdmf_rate', 'HDMF employee rate', 0.02, 'Statutory Reference', 'Rate', 'decimal rate', 'Effective on payout date', 'Required — block payroll'],
   ['hdmf_ceiling', 'HDMF compensation ceiling', 10000, 'Statutory Reference', 'Currency', '₱', 'Effective on payout date', 'Required — block payroll'],
-  ['bonus_tax_ceiling', '13th month and bonus tax ceiling', 90000, 'Reference Source', 'Currency', '₱', 'Effective on payout date', 'Use default'],
+  ['bonus_tax_ceiling', '13th month and bonus tax ceiling', 90000, 'Statutory Reference', 'Currency', '₱', 'Effective on payout date', 'Use default'],
   ['bonus_paid_ytd', '13th month and bonuses paid YTD', 50000, 'Payroll Transaction', 'Currency', '₱', 'Year to date', 'Treat as zero'],
   ['de_minimis_ceiling', 'De Minimis annual ceiling', 30000, 'Statutory Reference', 'Currency', '₱', 'Effective on payout date', 'Use default'],
   ['de_minimis_paid_ytd', 'De Minimis paid YTD', 12000, 'Payroll Transaction', 'Currency', '₱', 'Year to date', 'Treat as zero'],
@@ -91,15 +94,21 @@ const fieldCatalog = [
   ['previous_employer_taxable', 'Previous-employer taxable income', 180000, 'Employee Masterfile', 'Currency', '₱', 'Year to date', 'Treat as zero'],
   ['previous_employer_tax_withheld', 'Previous-employer tax withheld', 18000, 'Employee Masterfile', 'Currency', '₱', 'Year to date', 'Treat as zero'],
   ['tax_schedule_periods', 'Remaining tax collection periods', 4, 'Payroll Transaction', 'Integer', 'periods', 'Per payroll cutoff', 'Use default'],
-  ['provident_rate', 'Provident fund rate', 0.05, 'Reference Source', 'Rate', 'decimal rate', 'Static — configured', 'Use default'],
-  ['pension_rate', 'Pension fund rate', 0.03, 'Reference Source', 'Rate', 'decimal rate', 'Static — configured', 'Use default'],
+  ['provident_rate', 'Provident fund rate', 0.05, 'Company Configuration', 'Rate', 'decimal rate', 'Static — configured', 'Use default'],
+  ['pension_rate', 'Pension fund rate', 0.03, 'Company Configuration', 'Rate', 'decimal rate', 'Static — configured', 'Use default'],
   ['sickness_days', 'Approved sickness reimbursement days', 7, 'HRM Benefits', 'Decimal', 'days', 'Per payroll cutoff', 'Treat as zero'],
   ['maternity_days', 'Approved maternity benefit days', 105, 'HRM Benefits', 'Decimal', 'days', 'Per payroll cutoff', 'Treat as zero'],
   ['rounded_years_service', 'Rounded years of service', 8, 'System-generated', 'Decimal', 'years', 'Computed in this run', 'Required — block payroll'],
-  ['retirement_days_per_year', 'Retirement days per service year', 22.5, 'Reference Source', 'Decimal', 'days per year', 'Static — configured', 'Use default'],
+  ['retirement_days_per_year', 'Retirement days per service year', 22.5, 'Policy Engine', 'Decimal', 'days per year', 'Static — configured', 'Use default'],
   ['retirement_company_value', 'Company retirement plan value', 300000, 'Employee Masterfile', 'Currency', '₱', 'Effective on payout date', 'Treat as zero'],
   ['daily_rate', 'Daily rate', 1379.31, 'Another Computation', 'Currency', '₱', 'Computed in this run', 'Required — block payroll'],
   ['hourly_rate', 'Hourly rate', 172.41, 'Another Computation', 'Currency', '₱', 'Computed in this run', 'Required — block payroll'],
+  ['annual_rate', 'Annual rate', 360000, 'Another Computation', 'Currency', '₱', 'Computed in this run', 'Required — block payroll'],
+  // Employee Masterfile items a company formula may replace (17 Dec 2026): Variable Allowances rates and loan interest.
+  ['allowance_amount', 'Variable allowance amount (monthly)', 2000, 'Employee Masterfile', 'Currency', '₱', 'Effective on payout date', 'Treat as zero'],
+  ['loan_principal', 'Loan principal', 50000, 'Employee Masterfile', 'Currency', '₱', 'Effective on payout date', 'Treat as zero'],
+  ['loan_interest_rate', 'Loan interest rate (% a year)', 6, 'Employee Masterfile', 'Decimal', '% a year', 'Effective on payout date', 'Treat as zero'],
+  ['loan_terms', 'Loan terms', 12, 'Employee Masterfile', 'Integer', 'months', 'Effective on payout date', 'Treat as zero'],
   ['piece_units', 'Completed piece-rate units', 120, 'Timekeeping', 'Decimal', 'units', 'Per timekeeping cutoff', 'Treat as zero'],
   ['piece_unit_rate', 'Piece rate per unit', 35, 'Employee Masterfile', 'Currency', '₱ per unit', 'Effective on payout date', 'Required — block payroll'],
   ['ojt_days', 'OJT days rendered', 20, 'Timekeeping', 'Decimal', 'days', 'Per timekeeping cutoff', 'Treat as zero'],
@@ -116,11 +125,14 @@ const fieldCatalog = [
  * builds a sample-value palette destructures it that way. The metadata is
  * reached through `fieldMap`, which is what the Map Fields table renders.
  */
-export const fields = fieldCatalog.map(([code, label, sample]) => [code, label, sample]);
+// 11 Dec 2026: every field is shown as "Module - field" (e.g. "Employee Masterfile - Current basic pay") so a client can see
+// where its value comes from. `name` keeps the plain field name.
+const moduleLabel = (owner, label) => `${owner} - ${label}`;
+export const fields = fieldCatalog.map(([code, label, sample, owner]) => [code, moduleLabel(owner, label), sample]);
 
 export const fieldMap = Object.fromEntries(fieldCatalog.map(
   ([code, label, sample, owner, dataType, unit, timing, missingBehaviour]) =>
-    [code, { code, label, sample, owner, dataType, unit, timing, missingBehaviour }]));
+    [code, { code, label: moduleLabel(owner, label), name: label, sample, owner, dataType, unit, timing, missingBehaviour }]));
 
 /**
  * Where a mapped token gets its runtime value — for a referenced computation
@@ -193,6 +205,8 @@ export const coreComputations = [
   ['PCE-001', 'Piece Rate', 'Incentives', '{{piece_units}} * {{piece_unit_rate}}', 'Computes piece-rate earnings using completed units and the configured unit rate.'],
   ['OJT-001', 'OJT Allowance', 'Incentives', '{{ojt_days}} * {{ojt_daily_allowance}}', 'Computes OJT allowance from eligible rendered days.'],
   ['PRT-001', 'Part-Time Pay', 'Incentives', '{{part_time_hours}} * {{hourly_rate}}', 'Computes part-time pay from approved hours and the assigned hourly rate.'],
+  // Payroll already computes this step when a Basic Pay change takes effect inside the period, and its trace prints BAS-005.
+  ['BAS-005', 'Basic Pay Adjustment', 'Basic Pay', '({{new_daily_rate}} - {{old_daily_rate}}) * {{working_days}}', 'Pays the days from a new basic pay effectivity date inside the payroll period at the difference between the new and the old daily rate.'],
 ];
 
 /**
@@ -293,7 +307,7 @@ export function seedComputations() {
     description: item[4],
     status: 'Active',
     isBuiltIn: true,
-    scope: 'Atlas standard',
+    scope: 'Global Standard',
     parameters: cloneParameters(item[0]),
     version: '1.0',
     effectiveDate: '2026-01-01',
@@ -312,7 +326,7 @@ export function seedComputations() {
       description: `Standard ${category.toLowerCase()} computation included in the controlled Atlas library.`,
       status: index % 17 === 0 ? 'Inactive' : 'Active',
       isBuiltIn: true,
-      scope: 'Atlas standard',
+      scope: 'Global Standard',
       parameters: {},
       version: '1.0',
       effectiveDate: '2026-01-01',
@@ -334,7 +348,7 @@ export function isComputationToken(code) {
 
 function lexExpression(expression) {
   const cleaned = expression.replace(/\s+/g, '');
-  const matches = cleaned.match(/\{\{[a-z0-9_-]+\}\}|\d+(?:\.\d+)?|MAX|MIN|ROUND|[()+\-*/,]/gi) || [];
+  const matches = cleaned.match(/\{\{[a-z0-9_-]+\}\}|\d+(?:\.\d+)?|MAX|MIN|ROUND|[()+\-*/,^]/gi) || [];
   if (matches.join('').toUpperCase() !== cleaned.toUpperCase()) throw new Error('Only mapped fields, published computations, numbers, parentheses, and available operators are allowed.');
   return matches;
 }
@@ -389,11 +403,21 @@ export function evaluateExpression(expression, values, options = {}) {
     if (/^\d/.test(token)) return Number(token);
     throw new Error(`Unexpected token ${token}.`);
   };
+  // Exponent (17 Dec 2026): 2 ^ 3 = 8. It binds tighter than × and ÷ and groups from the right, so 2 ^ 3 ^ 2 = 2 ^ 9.
+  const parsePower = () => {
+    const base = parsePrimary();
+    if (peek() !== '^') return base;
+    take();
+    const power = parsePower();
+    const value = base ** power;
+    if (!Number.isFinite(value)) throw new Error('The exponent gives a number too large or not a number.');
+    return value;
+  };
   const parseProduct = () => {
-    let value = parsePrimary();
+    let value = parsePower();
     while (peek() === '*' || peek() === '/') {
       const operator = take();
-      const next = parsePrimary();
+      const next = parsePower();
       if (operator === '/' && next === 0) throw new Error('Division by zero is not allowed.');
       value = operator === '*' ? value * next : value / next;
     }

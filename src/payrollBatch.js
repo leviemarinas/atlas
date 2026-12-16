@@ -1,4 +1,52 @@
-const TYPES = Object.freeze(['Earning', 'Bonus', 'Deduction', 'Overtime', 'Work Days', 'Work Hours', 'Withholding Tax', 'Tax Forecast', 'Variable Allowance', 'Leave Conversion']);
+const TYPES = Object.freeze(['Earning', 'Bonus', 'Deduction', 'Loan', 'Overtime', 'Work Days', 'Work Hours', 'Withholding Tax', 'Tax Forecast', 'Variable Allowance', 'Leave Conversion']);
+
+/**
+ * Time & Attendance upload for one payroll transaction (3 Dec 2026): one row per employee, in place of the punch
+ * record for that employee in this run. A blank cell keeps the punch figure; a filled one replaces it.
+ */
+export const ATTENDANCE_COLUMNS = Object.freeze([
+  ['Employee Code', 'code'],
+  ['Days Worked', 'daysWorked'],
+  ['Absent Days', 'absentDays'],
+  ['Late (min)', 'tardinessMinutes'],
+  ['Undertime (min)', 'undertimeMinutes'],
+  ['Hours Worked', 'hoursWorked'],
+  ['Regular OT Hours', 'Regular'],
+  ['Rest Day OT Hours', 'Rest Day'],
+  ['Holiday OT Hours', 'Holiday'],
+  ['Night Differential Hours', 'Night Differential'],
+  ['Paid Leave Days', 'paidLeaveDays'],
+  ['Unpaid Leave Days', 'unpaidLeaveDays'],
+]);
+export const ATTENDANCE_OVERTIME_TYPES = Object.freeze(['Regular', 'Rest Day', 'Holiday', 'Night Differential']);
+
+export function parseAttendanceUpload(text, { employees = [] } = {}) {
+  const [headers = [], ...rows] = csvRows(text);
+  const lower = headers.map(value => value.toLowerCase());
+  if (!lower.includes('employee code')) return { headers, entries: [], errors: ['Missing required column: Employee Code'] };
+  const known = ATTENDANCE_COLUMNS.slice(1).filter(([label]) => lower.includes(label.toLowerCase()));
+  if (!known.length) return { headers, entries: [], errors: [`Add at least one attendance column: ${ATTENDANCE_COLUMNS.slice(1).map(([label]) => label).join(', ')}.`] };
+  const errors = [];
+  const seen = new Set();
+  const entries = rows.map((row, index) => {
+    const line = index + 2;
+    const code = row[lower.indexOf('employee code')] || '';
+    const values = {};
+    known.forEach(([label, key]) => {
+      const raw = row[lower.indexOf(label.toLowerCase())] ?? '';
+      if (String(raw).trim() === '') return;
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0) errors.push(`Row ${line}: ${label} must be a number of 0 or more.`);
+      else values[key] = value;
+    });
+    if (!employees.some(employee => employee.code === code)) errors.push(`Row ${line}: employee code "${code}" is not in the roster.`);
+    if (!Object.keys(values).length) errors.push(`Row ${line}: give at least one attendance figure for ${code || 'the employee'}.`);
+    if (seen.has(code)) errors.push(`Row ${line}: employee ${code} appears twice in this file.`);
+    seen.add(code);
+    return { row: line, code, type: 'Attendance', item: 'Time & Attendance', amount: 0, values };
+  });
+  return { headers, entries: errors.length ? [] : entries, errors };
+}
 
 function csvRows(text) {
   const rows = [];
@@ -75,20 +123,27 @@ export function parsePayrollBatch(text, { employees = [], payrollType = 'Regular
   return { headers, entries: errors.length ? [] : entries, errors };
 }
 
-export function applyPayrollBatch(overrides = {}, entries = [], employees = [], batchName = '') {
+export function applyPayrollBatch(overrides = {}, entries = [], employees = [], batchName = '', earningSetups = []) {
   const source = `Batch ${batchName}`;
   const next = structuredClone(overrides);
   entries.forEach(entry => {
     const employee = employees.find(row => row.code === entry.code);
     if (!employee) return;
     const current = next[employee.employeeId] || {};
-    if (entry.type === 'Variable Allowance') {
+    if (entry.type === 'Attendance') {
+      current.attendance = { ...entry.values, source };
+    } else if (entry.type === 'Loan') {
+      current.deductions = [...(current.deductions || []), { code: 'BATCH-LOAN', name: entry.item, group: 'Loan', kind: 'Company', due: entry.amount, outstanding: entry.amount, rank: 40, canAdjust: true, source }];
+    } else if (entry.type === 'Variable Allowance') {
       current.variableAllowances = [...(current.variableAllowances || []), { code: entry.item, rate: Number(entry.rate), hours: entry.amount, source }];
     } else if (entry.type === 'Leave Conversion') {
       current.leaveConversions = [...(current.leaveConversions || []), { leaveType: entry.item, days: entry.amount, date: entry.date || '', source }];
     } else if (entry.type === 'Earning' || entry.type === 'Overtime') {
       const name = entry.type === 'Overtime' ? `Overtime — ${entry.item}` : entry.item;
-      current.earnings = [...(current.earnings || []), { code: entry.type === 'Overtime' ? 'MAN-OT' : 'BATCH', name, classification: 'Taxable Allowance', amount: entry.amount, source }];
+      // An earning uploaded by name takes its taxability from its Earning Configuration; one that is not configured is taxable.
+      const setup = entry.type === 'Earning' ? earningSetups.find(row => String(row.name || '').toLowerCase() === entry.item.toLowerCase() || String(row.code || '').toLowerCase() === entry.item.toLowerCase()) : null;
+      const classification = setup?.taxability === 'Non-taxable' ? (setup.classification === 'De Minimis' ? 'De Minimis' : 'Non-taxable') : 'Taxable Allowance';
+      current.earnings = [...(current.earnings || []), { code: entry.type === 'Overtime' ? 'MAN-OT' : (setup?.code || 'BATCH'), name: setup?.name || name, classification, amount: entry.amount, source }];
     } else if (entry.type === 'Bonus') {
       current.bonuses = [...(current.bonuses || []), { name: entry.item, amount: entry.amount, source }];
     } else if (entry.type === 'Deduction') {
@@ -114,6 +169,7 @@ export function rollbackPayrollBatch(overrides = {}, batchName = '') {
       leaveConversions: (current.leaveConversions || []).filter(row => row.source !== source),
       variableAllowances: (current.variableAllowances || []).filter(row => row.source !== source),
     };
+    if (current.attendance?.source === source) delete next.attendance;
     Object.entries(current.batchFields || {}).forEach(([field, owner]) => {
       if (owner === source) delete next[field];
     });

@@ -45,7 +45,7 @@ import {
 } from './HRMKit.jsx';
 import { MiniTable, PayrollLineDetail, payslipTemplates, peso } from './PayrollLineDetail.jsx';
 import { downloadFile } from './fileDownload.js';
-import { applyPayrollBatch, parsePayrollBatch, rollbackPayrollBatch } from './payrollBatch.js';
+import { ATTENDANCE_COLUMNS, applyPayrollBatch, parseAttendanceUpload, parsePayrollBatch, rollbackPayrollBatch } from './payrollBatch.js';
 import { ImportDialog } from './ImportDialog';
 import { readTable, toCsvText, messagesByRow, downloadErrorWorkbook, downloadTemplate } from './importFlow.js';
 import { simpleTablePdf, spreadsheetXml } from './payrollExports.js';
@@ -72,6 +72,9 @@ function payItemCurrencies(employees = []) {
 }
 import { readHierarchy, readPolicies } from './PolicyComputations';
 import { readComputationLibrary, readReferences, resolveReferenceVersion } from './computationGovernance.js';
+import { amountByCode, linkableAmounts, linksInForce, readLinks, readVariables, runChoiceProblem } from './formulaVariables.js';
+import { replacementRows, replacementsInForce } from './formulaReplacements.js';
+import { describeScope } from './applicabilityScope.js';
 import { BINDABLE_MODULES } from './computationBindings.js';
 import { toIsoDate, OT_MULTIPLIERS, STATUTORY_OVERRIDE_LABELS, STATUTORY_MAX_FIRST } from './payrollEngine.js';
 import { readServiceConfiguration } from './serviceModules.jsx';
@@ -104,7 +107,8 @@ import './payrollApprovals.css';
 import { leaveBalancesAfterConversion, leaveConversionWindow, ytdWindow, overlapWarnings, batchProblems, batchDrafts, newBatchRow, numberBatch, toggleBatchCalendar } from './payrollRuns.js';
 import { policyAppliesToRun, policySelectionConflicts, policySnapshot, readManagedPolicies } from './policyManagement';
 import { effectiveReferenceRow, referenceRows } from './ReferenceTables';
-import { bonusHierarchyNames, bonusOrderFor } from './bonusHierarchy';
+import { bonusOrderOldestFirst, withTransactionOrder } from './bonusHierarchy';
+import { DraggableOrder } from './DraggableOrder.jsx';
 import {
   MONTHS,
   PAYROLL_STATUS_TABS,
@@ -450,6 +454,31 @@ const WIZARD_STEPS = ['Payroll details', 'Payroll computation', 'Employees', 'Re
 const BONUS_TYPES = ['13th Month Pay', '14th Month Pay', 'Performance Bonus', 'Retention Bonus', 'Mid-year Bonus', 'Signing Bonus'];
 const LEAVE_TYPES = ['Vacation Leave', 'Sick Leave', 'Service Incentive Leave'];
 
+/**
+ * Annex C 3.i-j: Tax Formula Type. Government Table is the default; Custom Forecast Formula takes a formula from the
+ * company's Computational Basis that works out each employee's projected taxable income for the year. The BIR annual
+ * tax table still works out the tax on it (16 Dec 2026).
+ */
+export function TaxFormulaChoice({ config, library, onChange, disabled = false }) {
+  const custom = config.taxFormulaType === 'Custom Forecast Formula';
+  const categories = [...new Set(library.map(item => item.category || 'Other'))];
+  return <div className="payroll-tax-formula">
+    <div className="payroll-checkrow" role="radiogroup" aria-label="Tax formula type">
+      {['Government Table', 'Custom Forecast Formula'].map(type => <label key={type}><input type="radio" name="tax-formula-type" disabled={disabled} checked={(config.taxFormulaType || 'Government Table') === type} onChange={() => onChange({ taxFormulaType: type, ...(type === 'Government Table' ? { forecastFormula: '' } : {}) })} /> {type}</label>)}
+    </div>
+    {custom
+      ? <label className="payroll-field">
+          <span>Custom forecast formula<em> *</em></span>
+          <select value={config.forecastFormula || ''} disabled={disabled} onChange={event => onChange({ forecastFormula: event.target.value })}>
+            <option value="">Select</option>
+            {categories.map(category => <optgroup key={category} label={category}>{library.filter(item => (item.category || 'Other') === category).map(item => <option key={item.code} value={item.code}>{item.code} {item.name}</option>)}</optgroup>)}
+          </select>
+          <small className="payroll-note">A formula from Computational Basis that works out each employee's projected taxable income for the year. Atlas takes the BIR annual tax table on it, less the tax already withheld, spread over this and the payrolls left in the payroll calendar year. Final pay, year-end adjustment and Direct, Expanded or Final tax types keep their own tax.</small>
+        </label>
+      : <p className="payroll-note">The tax table effective on the payout date, by each employee's tax type.</p>}
+  </div>;
+}
+
 function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, onCreate, requiresApproval, isPaAdmin }) {
   const [step, setStep] = useState(0);
   const [error, setError] = useState('');
@@ -492,7 +521,8 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
   }));
   const wizardCompanyId = readActiveCompanyId();
   const leaveSetup = useMemo(() => readServiceConfiguration('leaveBenefits', wizardCompanyId), [wizardCompanyId]);
-  const ytdRange = useMemo(() => ytdWindow(draft.config.ytd, draft), [draft.config.ytd, draft.payoutDate]);
+  const ytdRange = useMemo(() => ytdWindow(draft.config.ytd, draft), [draft.config.ytd, draft.payoutDate, draft.year]);
+  const forecastLibrary = useMemo(() => readComputationLibrary(readActiveCompanyId()).filter(item => item.status !== 'Inactive'), []);
   const conversionWindow = useMemo(() => leaveConversionWindow(draft.config.leaveConversion, leaveSetup), [draft.config.leaveConversion, leaveSetup]);
   // Earnings that opted in on their Earning Configuration, in the order they draw on the pool.
   const reclassifiable = useMemo(() => readServiceConfiguration('earnings', wizardCompanyId)
@@ -559,6 +589,7 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
     if (step === 1) {
       if (draft.config.leaveConversion.enabled && conversionWindow.source === 'Transaction' && conversionWindow.problem) return conversionWindow.problem;
       if (draft.config.ytd?.includePosted !== false && ytdRange.problem) return ytdRange.problem;
+      if (draft.config.computeTax && draft.config.taxFormulaType === 'Custom Forecast Formula' && !draft.config.forecastFormula) return 'Choose the custom forecast formula, or use the Government Table.';
       if (draft.config.computeOvertimeAdjustment) {
         const bad = Object.entries(draft.config.overtimeRates || {}).find(([, value]) => value !== '' && value !== undefined && !(Number(value) > 0));
         if (bad) return `The ${bad[0] === 'Night Differential' ? 'night differential' : bad[0] === 'Rest Day' ? 'rest day overtime' : bad[0] === 'Holiday' ? 'holiday overtime' : 'regular overtime'} rate must be more than 0, or left blank to use the company's rate.`;
@@ -778,7 +809,17 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
         <fieldset className="payroll-fieldset">
           <legend>13th month pay and bonuses</legend>
           <Switch label="Compute 13th month pay / bonus" hint="Unticked by default" checked={draft.config.thirteenthMonth.enabled} onChange={value => setNested('thirteenthMonth', 'enabled', value)} />
-          <label className="payroll-field"><span>Bonus Hierarchy</span>{(() => { const names = bonusHierarchyNames(); const policyChoice = readPolicies(readActiveCompanyId()).bonus?.hierarchy; const standard = names.includes('Standard') ? 'Standard' : names[0] || ''; const effective = names.includes(draft.config.bonusHierarchy) ? draft.config.bonusHierarchy : names.includes(policyChoice) ? policyChoice : standard; const order = bonusOrderFor(effective); return <><select value={draft.config.bonusHierarchy || ''} onChange={event => setConfig('bonusHierarchy', event.target.value)}><option value="">{`Policy default (${names.includes(policyChoice) ? policyChoice : standard})`}</option>{names.map(name => <option key={name} value={name}>{name}</option>)}</select><small className="field-hint">Decides which bonus uses the non-taxable Bonus Threshold first in this transaction. Saved with the transaction.</small>{!effective && <small className="field-hint bonus-order-warning" role="alert">No Bonus Hierarchy is in effect, so bonuses use the threshold oldest first.</small>}<small className="field-hint bonus-order-preview"><strong>Order{effective ? ` in ${effective}` : ''}:</strong> {order.length ? order.map((name, index) => `${index + 1}. ${name}`).join('  ›  ') : 'No bonuses are set up yet.'}</small></>; })()}</label>
+          {(() => {
+            // 11 Dec 2026: no Bonus Hierarchy. Bonuses use the threshold oldest first; dragging changes the order for this transaction only.
+            const order = withTransactionOrder(draft.config.bonusOrder, bonusOrderOldestFirst());
+            const changed = Array.isArray(draft.config.bonusOrder);
+            return <div className="payroll-field bonus-order-drag">
+              <span>Bonus order for this transaction{changed ? ' (changed)' : ' (oldest first)'}</span>
+              {order.length ? <DraggableOrder items={order} onChange={next => setConfig('bonusOrder', next)} label="Bonus order for this transaction" /> : <small className="field-hint">No bonuses are set up yet.</small>}
+              <small className="field-hint">Bonuses use the non-taxable Bonus Threshold oldest Bonus Configuration first. Drag a bonus up or down to change the order for this transaction only.</small>
+              {changed && <button type="button" className="link-button bonus-order-reset" onClick={() => setConfig('bonusOrder', undefined)}>Use the oldest-first order again</button>}
+            </div>;
+          })()}
           {draft.config.thirteenthMonth.enabled && <>
             <div className="payroll-field-grid">
               <FieldRow label="Basis" hint="A custom basis takes the uploaded amount and locks the bonus selection">
@@ -811,8 +852,7 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
         <fieldset className="payroll-fieldset">
           <legend>Tax</legend>
           <Switch label="Compute tax" hint="Employees whose 201 file switches withholding tax off stay excluded" checked={draft.config.computeTax} onChange={value => setConfig('computeTax', value)} />
-          <div className="payroll-field-grid">
-          </div>
+          {draft.config.computeTax && <TaxFormulaChoice config={draft.config} library={forecastLibrary} onChange={patch => setDraft(previous => ({ ...previous, config: { ...previous.config, ...patch } }))} />}
           <Switch label="Compute final pay" hint="Brings in separated employees and puts them on the annualised tax table" checked={draft.config.computeFinalPay} onChange={value => setConfig('computeFinalPay', value)} />
           <Switch label="Annualize tax (year-end adjustment)" hint="Computes each employee's tax for the whole year on the BIR annual table — year-to-date plus this run — and withholds the difference, or refunds an over-withholding. Use on the last payroll of the year." checked={draft.config.annualizeTax} onChange={value => setConfig('annualizeTax', value)} />
           <Switch label="Withhold forecast tax in advance" hint="Adds an editable forecast tax amount per employee, as its own column, withheld on top of the computed tax — for example after a previous employer. Not applied on annualizing lines" checked={Boolean(draft.config.taxForecast?.enabled)} onChange={value => setNested('taxForecast', 'enabled', value)} />
@@ -993,7 +1033,7 @@ function CreateWizard({ runs, calendars, policies: managedPolicies, onCancel, on
                 { key: 'c3', label: 'Collection schedule', value: draft.config.statutorySchedule },
                 { key: 'c4', label: 'Zero basic pay', value: draft.config.zeroBasicPay ? 'Yes' : 'No' },
                 { key: 'c5', label: '13th month / bonus', value: draft.config.thirteenthMonth.enabled ? `${draft.config.thirteenthMonth.bonusTypes.join(', ')} · ceiling ${peso(draft.config.thirteenthMonth.ntThreshold)}` : 'Not computed' },
-                { key: 'c6', label: 'Tax', value: draft.config.computeTax ? 'Per employee tax type, on the tax table effective on the payout date' : 'Not computed' },
+                { key: 'c6', label: 'Tax', value: !draft.config.computeTax ? 'Not computed' : draft.config.taxFormulaType === 'Custom Forecast Formula' ? `Custom forecast formula ${draft.config.forecastFormula}: projected year on the BIR annual table, spread over the payrolls left` : 'Per employee tax type, on the tax table effective on the payout date' },
                 { key: 'c6b', label: 'Tables applied', value: tablesFor(draft.periodEnd || draft.payoutDate).map(table => `${table.label} ${table.code}`).join(' · ') || 'Choose a payout date' },
                 { key: 'c7', label: 'Final pay', value: draft.config.computeFinalPay ? 'Computed on the annualised table' : 'Not computed' },
                 { key: 'c8', label: 'Employees', value: `${included.length} included, ${excluded.length} excluded` },
@@ -1383,6 +1423,88 @@ function RunPayItemsPanel({ run, result, editable, isPaAdmin, onNotify, onSave }
   </section>;
 }
 
+/**
+ * Formulas in this run (16 Dec 2026): which formula computes each linkable payroll amount in this transaction. The
+ * company setting (a formula's Replaces built-in computation with its Company assignment, 17 Dec 2026) applies
+ * unless P&A chooses another Active formula here, for this transaction only, with a reason. Statutory contributions,
+ * tax, the minimum wage and the totals are locked and not listed.
+ */
+function RunFormulasPanel({ run, result, companyId, editable, isPaAdmin, onNotify, onSave }) {
+  const library = useMemo(() => readComputationLibrary(companyId).filter(item => item.status !== 'Inactive'), [companyId]);
+  const companyLinks = useMemo(() => ({ ...linksInForce(readLinks(companyId), run.payoutDate || run.periodEnd), ...replacementsInForce(replacementRows(readComputationLibrary(companyId)), run.payoutDate || run.periodEnd) }), [companyId, run.payoutDate, run.periodEnd]);
+  const saved = run.config?.formulaChoices || [];
+  const savedMap = Object.fromEntries(saved.map(choice => [choice.amountCode, choice.formulaCode]));
+  const [choices, setChoices] = useState(savedMap);
+  const [reason, setReason] = useState('');
+  const [open, setOpen] = useState(saved.length > 0);
+  useEffect(() => { setChoices(Object.fromEntries((run.config?.formulaChoices || []).map(choice => [choice.amountCode, choice.formulaCode]))); }, [run.config?.formulaChoices]);
+  const canChange = editable && isPaAdmin;
+  const savedTax = { taxFormulaType: run.config?.taxFormulaType || 'Government Table', forecastFormula: run.config?.forecastFormula || '' };
+  const [tax, setTax] = useState(savedTax);
+  useEffect(() => { setTax({ taxFormulaType: run.config?.taxFormulaType || 'Government Table', forecastFormula: run.config?.forecastFormula || '' }); }, [run.config?.taxFormulaType, run.config?.forecastFormula]);
+  const taxDirty = tax.taxFormulaType !== savedTax.taxFormulaType || (tax.taxFormulaType === 'Custom Forecast Formula' && tax.forecastFormula !== savedTax.forecastFormula);
+  const forecastLines = (result?.lines || []).filter(line => (line.steps || []).some(step => step.forecastFormula)).length;
+  const dirty = taxDirty || JSON.stringify(Object.entries(choices).filter(([, code]) => code).sort()) !== JSON.stringify(Object.entries(savedMap).sort());
+  const byFormula = useMemo(() => {
+    const counts = {};
+    (result?.lines || []).forEach(line => (line.steps || []).forEach(step => {
+      if (step.linkedFormula) counts[step.code] = (counts[step.code] || 0) + 1;
+    }));
+    return counts;
+  }, [result]);
+  const rows = linkableAmounts().filter(amount => amount.payroll !== false).map(amount => {
+    const link = companyLinks[amount.code];
+    const group = link?.employeeGroup && !(link.employeeGroup.groups || []).includes('All Employees') ? `, ${describeScope(link.employeeGroup)}` : '';
+    return { key: amount.code, amount, company: link ? `${link.formulaCode} (from ${formatUsDate(link.effectiveDate)}${group})` : 'Built-in', chosen: choices[amount.code] || '', employees: byFormula[amount.code] || 0 };
+  });
+  const save = () => {
+    const formulaChoices = Object.entries(choices).filter(([, code]) => code).map(([amountCode, formulaCode]) => {
+      const before = saved.find(choice => choice.amountCode === amountCode && choice.formulaCode === formulaCode);
+      return before || { amountCode, formulaCode, reason: reason.trim(), by: '', at: new Date().toISOString() };
+    });
+    const problem = (tax.taxFormulaType === 'Custom Forecast Formula' && !tax.forecastFormula ? 'Choose the custom forecast formula, or use the Government Table.' : '')
+      || runChoiceProblem(formulaChoices, { library, reason, variables: readVariables(), asOf: run.payoutDate || run.periodEnd });
+    if (problem) { onNotify(problem, 'bad'); return; }
+    onSave({ runFormulas: { formulaChoices, reason: reason.trim(), ...(taxDirty ? { tax: { taxFormulaType: tax.taxFormulaType, forecastFormula: tax.taxFormulaType === 'Custom Forecast Formula' ? tax.forecastFormula : '' } } : {}) } });
+    setReason('');
+  };
+  return <section className="hrm-section payroll-currency-panel">
+    <div className="payroll-currency-panel-head">
+      <h3 className="hrm-section-title">Formulas in this run</h3>
+      <button type="button" className="hrm-btn outline" onClick={() => setOpen(value => !value)}>{open ? 'Hide' : saved.length ? `Show (${saved.length} chosen for this run)` : 'Show'}</button>
+    </div>
+    {open && <>
+      <p className="payroll-note">Each amount uses the company setting: the formula that replaces it in Settings › Standard Computation Library (Formulas and Company assignment), in force on the payout date for its Employee Group. P&amp;A can choose another Active formula for this transaction only; the reason is kept in Approvals &amp; audit. Statutory contributions, tax, the minimum wage and the totals are locked and not listed. Earnings, bonuses, deductions and loans use their Computation mapping.</p>
+      <MiniTable
+        columns={[
+          { key: 'code', label: 'Code', render: row => row.amount.code },
+          { key: 'name', label: 'Payroll amount', render: row => row.amount.name },
+          { key: 'company', label: 'Company setting' },
+          { key: 'chosen', label: 'This transaction', render: row => <select aria-label={`Formula for ${row.amount.name} in this transaction`} disabled={!canChange} value={row.chosen} onChange={event => setChoices(previous => ({ ...previous, [row.amount.code]: event.target.value }))}>
+            <option value="">Use the company setting</option>
+            {[...new Set(library.map(item => item.category))].map(category => <optgroup key={category} label={category}>
+              {library.filter(item => item.category === category && item.code !== row.amount.code).map(item => <option key={item.code} value={item.code}>{item.code} · {item.name}</option>)}
+            </optgroup>)}
+          </select> },
+          { key: 'employees', label: 'Employees by formula', align: 'right', render: row => row.employees || '—' },
+        ]}
+        rows={rows}
+      />
+      <h4 className="hrm-section-title" style={{ fontSize: 14, marginTop: 16 }}>Tax formula type</h4>
+      {run.config?.computeTax === false
+        ? <p className="payroll-note">Tax is not computed in this transaction.</p>
+        : <>
+          <TaxFormulaChoice config={tax} library={library} disabled={!canChange} onChange={patch => setTax(previous => ({ ...previous, ...patch }))} />
+          {savedTax.taxFormulaType === 'Custom Forecast Formula' && <p className="payroll-note">{forecastLines} {forecastLines === 1 ? 'employee was' : 'employees were'} taxed with {savedTax.forecastFormula}. An employee it could not compute for shows a Warning and used the government table.</p>}
+        </>}
+      {dirty && <div className="payroll-field-grid payroll-run-items-controls"><FieldRow label="Reason (required)"><input value={reason} onChange={event => setReason(event.target.value)} placeholder="Why this transaction uses another formula" /></FieldRow></div>}
+      {dirty && <div className="hrm-toolbar end"><button type="button" className="hrm-btn primary" onClick={save}>Save and recalculate</button></div>}
+      {!editable && <p className="payroll-note">Formulas can be changed while the transaction is Open.</p>}
+      {editable && !isPaAdmin && <p className="payroll-note">Only P&amp;A can choose formulas for a transaction.</p>}
+    </>}
+  </section>;
+}
+
 
 /** Who has signed, and who is next, across the levels this transaction needs. */
 function ApprovalProgress({ run }) {
@@ -1438,6 +1560,7 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
   const correctionsHere = useMemo(() => readCorrections(readActiveCompanyId()), [correctionsVersion, run.id, run.status]);
   const table = useTableState();
   const [batchDialogOpen, setBatchDialogOpen] = useState(false);
+  const [attendanceDialogOpen, setAttendanceDialogOpen] = useState(false);
 
   const capability = capabilitiesOf(run);
   const result = run.result;
@@ -1465,7 +1588,7 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
     loans: line.status === 'Computed' ? peso(line.loans.reduce((sum, item) => sum + item.deducted, 0)) : '—',
     netPay: line.status === 'Computed' ? peso(line.netPay) : '—',
     flags: line.status === 'Computed'
-      ? [line.finalPay && 'Final pay', line.onHold && 'On hold', line.proration && 'Pro-rated', line.grossUp && 'Grossed up', run.overrides?.[line.employeeId] && 'Manually edited', (line.payItemAdjustments || []).some(change => change.scope === 'employee') && 'Pay items changed', line.takeHomeOverride && 'Take-home changed', ...(line.currencyPayouts || []).slice(1).map(payout => `${formatCurrency(payout.amount, payout.currency, payout.symbol)} in ${payout.currency}${payout.hours ? ` (${payout.hours} hrs)` : ''}`)].filter(Boolean).join(' · ') || '—'
+      ? [line.finalPay && 'Final pay', line.onHold && 'On hold', line.proration && 'Pro-rated', line.grossUp && 'Grossed up', lineChangeFlags(run.overrides?.[line.employeeId]).manual && 'Manually edited', lineChangeFlags(run.overrides?.[line.employeeId]).upload && 'Uploaded', (line.payItemAdjustments || []).some(change => change.scope === 'employee') && 'Pay items changed', line.takeHomeOverride && 'Take-home changed', ...(line.currencyPayouts || []).slice(1).map(payout => `${formatCurrency(payout.amount, payout.currency, payout.symbol)} in ${payout.currency}${payout.hours ? ` (${payout.hours} hrs)` : ''}`)].filter(Boolean).join(' · ') || '—'
       : line.exclusionReason,
   })), [result, run.overrides]);
 
@@ -1481,6 +1604,36 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
   const exportReport = format => {
     downloadTable(format, `${run.transactionNumber}-${report.key}`, `${report.label} — ${run.transactionNumber}`, report.columns.map(column => column.label), reportRows.map(row => report.columns.map(column => row[column.key])));
     onNotify(`${report.label} exported for ${run.transactionNumber}.`);
+  };
+
+  /** Time & Attendance upload: one row per employee, validated as a whole, then committed or rolled back like a batch. */
+  const uploadAttendance = async file => {
+    const sheet = await readTable(file, ['employee code'], { columnsHint: `Use the downloaded template: ${ATTENDANCE_COLUMNS.map(([label]) => label).join(', ')}.` });
+    if (sheet.error) { onNotify(sheet.error, 'bad'); return { ok: false, message: sheet.error }; }
+    const { entries: parsed, errors } = parseAttendanceUpload(toCsvText(sheet.headers, sheet.rows), { employees: currentRoster() });
+    onSaveOverride({
+      batch: {
+        id: `batch-${Date.now()}`,
+        name: file.name,
+        kind: 'Time & Attendance',
+        source: 'Time & Attendance upload',
+        uploadedAt: new Date().toISOString().slice(0, 19).replace('T', ' '),
+        uploadedBy: actor,
+        rowCount: parsed.length,
+        status: errors.length ? 'Rejected' : 'Validated',
+        errors,
+        committedAt: '',
+        committedBy: '',
+        entries: errors.length ? [] : parsed,
+      },
+    });
+    if (errors.length) {
+      downloadErrorWorkbook(file.name, 'Attendance', sheet.headers, sheet.rows, messagesByRow(errors, sheet.rows.length));
+      onNotify(`${file.name}: ${errors.length} ${plural(errors.length, 'problem')} found, nothing was committed. Check the downloaded file for details — ${errors[0]}`, 'bad');
+      return { ok: false, message: `${errors.length} ${plural(errors.length, 'problem')} found, so nothing was committed. Check the downloaded file for details.` };
+    }
+    onNotify(`${file.name} validated — attendance for ${parsed.length} ${plural(parsed.length, 'employee')} ready to commit in Batch uploads.`, 'ok');
+    return { ok: true, message: `Attendance for ${parsed.length} ${plural(parsed.length, 'employee')} validated. Commit it in Batch uploads.` };
   };
 
   /** The Import step of the Upload dialog: an Excel workbook is read, validated as a whole, and committed only if every row passes. */
@@ -1675,6 +1828,7 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
 
     {result && <RunReclassificationPanel run={run} editable={capability.updateTransaction} isPaAdmin={isPaAdmin} onNotify={onNotify} onSave={onSaveOverride} />}
     {result && <RunPayItemsPanel run={run} result={result} editable={capability.updateTransaction} isPaAdmin={isPaAdmin} onNotify={onNotify} onSave={onSaveOverride} />}
+    {result && <RunFormulasPanel run={run} result={result} companyId={run.companyId || readActiveCompanyId()} editable={capability.updateTransaction} isPaAdmin={isPaAdmin} onNotify={onNotify} onSave={onSaveOverride} />}
 
     <SegmentedTabs tabs={RUN_TABS} value={tab} onChange={setTab} ariaLabel="Transaction" />
 
@@ -1709,9 +1863,21 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
     </>}
 
     {tab === 'timekeeping' && <section className="hrm-section">
-      <h3 className="hrm-section-title">Timekeeping and HRM data for this transaction</h3>
+      <div className="hrm-toolbar">
+        <div className="hrm-toolbar-left"><h3 className="hrm-section-title">Timekeeping and HRM data for this transaction</h3></div>
+        <div className="hrm-toolbar-right">
+          <GhostButton onClick={() => {
+            downloadTemplate('payroll-attendance-template.xlsx', 'Attendance', ATTENDANCE_COLUMNS.map(([label]) => label), [
+              ['0011223345', '10', '1', '15', '0', '80', '2', '', '', '', '0', '0'],
+            ]);
+            onNotify('Time & Attendance template downloaded.');
+          }}>Download attendance template</GhostButton>
+          <button type="button" className="hrm-btn outline" disabled={!capability.edit} onClick={() => setAttendanceDialogOpen(true)}>Upload attendance</button>
+          {attendanceDialogOpen && <ImportDialog historyKey={`payroll-attendance:${run.transactionNumber}`} onImport={uploadAttendance} onClose={() => setAttendanceDialogOpen(false)} />}
+        </div>
+      </div>
       <p className="page-description">
-        Imported from the punch record for {formatUsDate(run.timekeepingStart)} to {formatUsDate(run.timekeepingEnd)}. Nothing is copied into the transaction — the run reads the punches directly, so a corrected punch changes the payroll line the next time it is recalculated.
+        Uploaded Time & Attendance replaces the punch figures it gives for that employee (a blank cell keeps the punch value); commit or roll it back in Batch uploads. Otherwise the figures come from the punch record for {formatUsDate(run.timekeepingStart)} to {formatUsDate(run.timekeepingEnd)}. Nothing is copied into the transaction — the run reads the punches directly, so a corrected punch changes the payroll line the next time it is recalculated.
       </p>
       <MiniTable
         columns={[
@@ -1724,6 +1890,7 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
           { key: 'overtimeHours', label: 'Approved OT hours', align: 'right' },
           { key: 'paidLeaveDays', label: 'Paid leave', align: 'right' },
           { key: 'unpaidLeaveDays', label: 'Unpaid leave', align: 'right' },
+          { key: 'source', label: 'Source', render: row => row.source || 'Punch record' },
         ]}
         rows={(result?.lines || []).filter(line => line.status === 'Computed').map(line => ({ key: line.employeeId, name: line.name, ...line.attendance }))}
         empty="Recalculate the transaction to import timekeeping."
@@ -1751,6 +1918,7 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
           <GhostButton onClick={() => {
             downloadTemplate('payroll-batch-template.xlsx', 'Batch', ['Employee Code', 'Pay Item Type', 'Pay Item', 'Amount', 'Conversion Date', 'Rate'], [
               ['0011223345', 'Earning', 'Sample allowance', '0', '', ''],
+              ['0011223345', 'Loan', 'Salary Loan', '1000', '', ''],
               ['0011223345', 'Leave Conversion', 'Vacation Leave', '5', '11/15/2025', ''],
               ['0011223345', 'Variable Allowance', 'Lecture Fee', '12', '', '100'],
               ['0011223345', 'Tax Forecast', 'Forecast tax', '1500', '', ''],
@@ -1839,7 +2007,7 @@ function RunDetail({ run, runs, context, hrmData, onBack, onAction, onNotify, on
         {(() => {
           const journal = journalFor(result, context.registers?.payCodes || [], context.serviceConfig || {});
           return <>
-            <p className="page-description">Generated from each pay item's GL Breakdown, GL Name and Sub-GL Name (Services Information › Payroll), and the pay codes' accounts for the rest. Debits {peso(journal.debit)} · credits {peso(journal.credit)} — <strong>{journal.balanced ? 'balanced' : 'out of balance'}</strong>.</p>
+            <p className="page-description">Generated from each pay item's GL Breakdown, GL Name and Sub-GL Name (Services Information › Payroll), and the pay codes' accounts for the rest. An employee's costs (salaries, earnings, bonuses and the employer's statutory share) are split by the employee's Cost Allocation (Employee Masterfile › Payroll Entries) where one is saved. Debits {peso(journal.debit)} · credits {peso(journal.credit)} — <strong>{journal.balanced ? 'balanced' : 'out of balance'}</strong>.</p>
             <MiniTable
               columns={[
                 { key: 'account', label: 'GL account' },
@@ -1961,6 +2129,27 @@ function RemarksModal({ action, onClose, onConfirm }) {
  * The employees whose De Minimis benefit went past its ceiling in a computed run. The engine already
  * reclassifies the excess as taxable (RCL-001); this is what the screen tells the user about it.
  */
+/**
+ * What a transaction holds for one employee: uploaded figures (a committed batch or Time & Attendance upload),
+ * hand edits, or nothing left at all (for example after a rollback), so the line is labelled for what it really carries.
+ */
+function lineChangeFlags(override) {
+  const flags = { upload: false, manual: false };
+  if (!override) return flags;
+  Object.entries(override).forEach(([key, value]) => {
+    if (key === 'batchFields' || value === undefined || value === null || value === '') return;
+    if (key === 'attendance') { flags.upload = true; return; }
+    if (Array.isArray(value)) {
+      value.forEach(item => { if (String(item?.source || '').startsWith('Batch ')) flags.upload = true; else flags.manual = true; });
+      return;
+    }
+    if (typeof value === 'object' && !Object.keys(value).length) return;
+    if (override.batchFields?.[key]) flags.upload = true;
+    else flags.manual = true;
+  });
+  return flags;
+}
+
 function deMinimisCeilingHits(run) {
   return (run?.result?.lines || []).flatMap(line => (line.steps || [])
     .filter(step => step.code === 'RCL-001' && /De Minimis/.test(step.source || ''))
@@ -2018,6 +2207,9 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
     deductions: readRegister('deductions', companyId),
     bonuses: readRegister('bonuses', companyId),
     payCodes: readRegister('payCodes', companyId),
+    sssBenefits: readRegister('sssBenefits', companyId),
+    // Regional minimum wage rates: a % of Minimum Wage De Minimis ceiling is worked out from them.
+    mweRates: readRegister('mweRates', companyId),
   }), [companyId, readRegister]);
   const hierarchy = useMemo(() => readHierarchy(readReferenceEntries(companyId)), [companyId]);
   const policies = useMemo(() => readPolicies(companyId), [companyId]);
@@ -2033,6 +2225,8 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
     ...Object.fromEntries(BINDABLE_MODULE_KEYS.map(key => [key, readServiceConfiguration(key, companyId)])),
     // Time & Attendance › schedule, grace, break and rounding that attendance is measured against.
     timeAttendance: readServiceConfiguration('timeAttendance', companyId),
+    // Payroll › De Minimis Leave Threshold: the non-taxable days of converted leave a year.
+    leaveThreshold: readServiceConfiguration('leaveThreshold', companyId),
   }), [companyId]);
   // Bindings resolve reference rows at the version effective on the payout
   // date, so the sources travel with their whole version history.
@@ -2191,10 +2385,8 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
     const timekeepingWorkDays = Number((readScoped('atlas-core-si-work-days-v1', [], companyId) || [])[0]?.perYear) || 0;
     const workDaysPerYear = Number(controls.find(item => Number(item.factorDays) > 0)?.factorDays) || timekeepingWorkDays || draft.config.workDaysPerYear;
     const workHoursPerDay = Number(controls.find(item => Number(item.workHoursPerDay) > 0)?.workHoursPerDay) || draft.config.workHoursPerDay;
-    const policyBonusHierarchy = readPolicies(companyId).bonus?.hierarchy;
-    // A hierarchy that is gone or inactive ranks nothing: bonuses then go oldest first, and the transaction records that no hierarchy was in effect.
-    const bonusHierarchyName = bonusHierarchyNames().includes(draft.config.bonusHierarchy) ? draft.config.bonusHierarchy : bonusHierarchyNames().includes(policyBonusHierarchy) ? policyBonusHierarchy : (bonusHierarchyNames().includes('Standard') ? 'Standard' : bonusHierarchyNames()[0] || '');
-    const bonusCeilingOrder = bonusOrderFor(bonusHierarchyName);
+    // The order dragged on this transaction, else oldest first (11 Dec 2026: no Bonus Hierarchy).
+    const bonusCeilingOrder = withTransactionOrder(draft.config.bonusOrder, bonusOrderOldestFirst());
     const funds = controls.filter(item => item.type === 'Provident / Pension Fund').map(item => ({ code: item.code, name: item.name, fundType: item.fundType || 'Provident Fund', basis: item.fundBasis || 'Basic Pay', employeeRate: item.employeeRate || 0, employerRate: item.employerRate || 0 }));
     const drafts = batchDrafts(draft);
     const numbers = numberBatch(drafts, runs);
@@ -2202,7 +2394,7 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
     const failures = [];
     drafts.forEach((item, index) => {
     const warnings = overlapWarnings({ ...item, transactionMode: 'Single', additional: undefined }, [...runs, ...filed]);
-    const created = withWarnings(fileRun({ ...item, approvalLevels: levelsForCalendar(calendars, item.calendarCode), approvalFlow: levelsForCalendar(calendars, item.calendarCode) ? flowFor(readApprovalHierarchy(companyId), levelsForCalendar(calendars, item.calendarCode)) : undefined, transactionNumber: numbers[index], companyId, overlapWarnings: warnings, config: { ...draft.config, leaveConversion: conversionWindow ? { ...draft.config.leaveConversion, window: { start: conversionWindow.start, end: conversionWindow.end, source: conversionWindow.source } } : draft.config.leaveConversion, workDaysPerYear, workHoursPerDay, ecolaTreatment, bonusCeilingOrder, bonusHierarchy: bonusHierarchyName, funds, bonusCeiling: draft.config.bonusCeiling ?? (() => { const value = effectiveReferenceRow('bonus-ceilings')?.ceiling; return Number.isFinite(Number(value)) && value !== '' ? Number(value) : 90000; })() } }, { runs, actor, isPaAdmin, requiresApproval: requiresBackdateApproval }), warnings);
+    const created = withWarnings(fileRun({ ...item, approvalLevels: levelsForCalendar(calendars, item.calendarCode), approvalFlow: levelsForCalendar(calendars, item.calendarCode) ? flowFor(readApprovalHierarchy(companyId), levelsForCalendar(calendars, item.calendarCode)) : undefined, transactionNumber: numbers[index], companyId, overlapWarnings: warnings, config: { ...draft.config, leaveConversion: conversionWindow ? { ...draft.config.leaveConversion, window: { start: conversionWindow.start, end: conversionWindow.end, source: conversionWindow.source } } : draft.config.leaveConversion, workDaysPerYear, workHoursPerDay, ecolaTreatment, bonusCeilingOrder, bonusOrderSource: Array.isArray(draft.config.bonusOrder) ? 'transaction' : 'oldest', funds, bonusCeiling: draft.config.bonusCeiling ?? (() => { const value = effectiveReferenceRow('bonus-ceilings')?.ceiling; return Number.isFinite(Number(value)) && value !== '' ? Number(value) : 90000; })() } }, { runs, actor, isPaAdmin, requiresApproval: requiresBackdateApproval }), warnings);
     const outcome = applyAction(created, 'recalculate', { actor, runs: [...runs, ...filed], context: contextFor(created) });
     const stored = outcome.error ? created : outcome.run;
     commit(stored);
@@ -2247,6 +2439,17 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
       });
       toast('Pay items saved and the transaction recalculated.');
     }
+    if (payload.runFormulas) {
+      if (!isPaAdmin) { toast('Only P&A can choose formulas for a transaction.', 'bad'); return; }
+      const { formulaChoices, reason, tax } = payload.runFormulas;
+      const stamped = formulaChoices.map(choice => (choice.by ? choice : { ...choice, by: actor }));
+      next = withAudit({ ...next, config: { ...next.config, formulaChoices: stamped, ...(tax || {}) } }, {
+        action: 'Formulas changed for the run',
+        actor,
+        detail: `${stamped.length ? stamped.map(choice => `${amountByCode(choice.amountCode)?.name || choice.amountCode}: ${choice.formulaCode}`).join('; ') : 'All amounts use the company setting'}${tax ? `; Tax formula type: ${tax.taxFormulaType}${tax.forecastFormula ? ` (${tax.forecastFormula})` : ''}` : ''} — ${reason}`,
+      });
+      toast('Formulas saved and the transaction recalculated.');
+    }
     if (payload.runReclass) {
       const { runOrder, runLimits, reason, names, defaultOrder } = payload.runReclass;
       if (runOrder.length && !isPaAdmin) { toast('Only P&A can reorder the reclassification hierarchy on a run.', 'bad'); return; }
@@ -2267,7 +2470,7 @@ export function PayrollProcessingWorkspace({ companyId: scopedCompanyId, onBack,
     if (payload.commitBatch) {
       const batch = (next.batches || []).find(row => row.id === payload.commitBatch);
       if (!batch) { toast('The selected batch no longer exists.', 'bad'); return; }
-      const overrides = applyPayrollBatch(next.overrides || {}, batch.entries || [], currentRoster(), batch.name);
+      const overrides = applyPayrollBatch(next.overrides || {}, batch.entries || [], currentRoster(), batch.name, readServiceConfiguration('earnings', companyId));
       next = {
         ...next,
         overrides,

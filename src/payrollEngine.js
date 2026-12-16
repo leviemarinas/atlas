@@ -36,10 +36,13 @@
  *  14  net pay            — PAY-002, then split across the employee's banks
  */
 
+import { leaveThresholdFor } from './leaveThreshold.js';
 import { computationByCode, evaluateExpression, parameterDefaults, seedComputations } from './computationCatalog.js';
 import { ENGINE_SUPPLIED_FIELDS, evaluateBinding } from './computationBindings.js';
+import { amountByCode, linksInForce, payrollsLeftInYear, runFormulaChoices, variableValuesFor } from './formulaVariables.js';
 import { coversEmployee, describeScope } from './applicabilityScope.js';
-import { masterfileContributions, overtimeMultipliersFor } from './employeePayrollBridge.js';
+import { formulaInForce, replacementsInForce } from './formulaReplacements.js';
+import { masterfileContributions, overtimeMultipliersFor, overtimeRecordFor } from './employeePayrollBridge.js';
 import { approvedRate, incomesFor, normalizeGrossUpPolicy, settleGross, solveGross } from './grossUpCore.js';
 import { requestAppliesToTransaction, staggeredDue } from './staggeredPayments.js';
 import { DEFAULT_ROUNDING, placesForStep, roundTo } from './payrollRounding.js';
@@ -49,16 +52,23 @@ import {
   bracketFor,
   graduatedTax,
   rateContribution,
+  deMinimisLeaveDays,
   deMinimisRules,
+  DM_UNIT_PERCENT,
+  semesterOf,
   splitDeMinimis,
   sssContribution,
 } from './statutorySchedules.js';
+import { MWE_COLUMNS, MWE_RATE_ROWS, mweRateByCode, mweRateOn } from './mweRates.js';
 
 /* ------------------------------------------------------------------ helpers */
 
 const number = value => Number(value) || 0;
 export const round2 = value => Number((Number(value) || 0).toFixed(2));
 const sum = (rows, pick) => rows.reduce((total, row) => total + number(pick(row)), 0);
+
+/** Vacation Leave by name or code, as HRM and an upload write it. */
+export const isVacationLeave = type => /^(vl|vacation leave)$/i.test(String(type || '').trim());
 
 /** MM/DD/YYYY, DD-Mon-YYYY and ISO all appear in the stores; compare as ISO. */
 export function toIsoDate(value) {
@@ -109,8 +119,8 @@ export const STATUTORY_OVERRIDE_LABELS = Object.freeze({
   hdmfEmployee: 'Pag-IBIG employee share', hdmfEmployer: 'Pag-IBIG employer share',
 });
 
-/** Converted leave is non-taxable up to this many days a year when the leave setup defers to the statutory rule. */
-const LEAVE_NON_TAXABLE_DAYS = 10;
+/* Converted leave is non-taxable up to the company's De Minimis Leave Threshold (Services Information > Payroll),
+ * counted over the year, when the leave setup defers to the statutory rule; 12 days (Annex A) when none is set. */
 
 /** Overtime premium per type. Timekeeping owns the hours; payroll owns the rate. */
 export const OT_MULTIPLIERS = Object.freeze({ Regular: 1.25, 'Night Differential': 1.1, 'Rest Day': 1.3, Holiday: 2 });
@@ -179,9 +189,13 @@ export function boundResolverFor(context = {}, runtime = {}, employee = null) {
           entries: [],
         };
       }
+      // Company assignment (17 Dec 2026): the mapped formula applies only from its Effectivity Date and to its Employee
+      // Group. Before that, or for someone outside the group, the pay item keeps its built-in treatment.
+      const mapped = library.find(item => item.code === String(found.computationCode || '').toUpperCase());
+      if (mapped && !formulaInForce(mapped, { asOf: context.asOf || '', employee }).inForce) return null;
       // The payout date decides which of a client's dated values applies, so a
       // rate changed from October never reaches a September payroll.
-      return evaluateBinding({ record: found, library, runtime, references, asOf: context.asOf || '' });
+      return evaluateBinding({ record: found, library, runtime, references, asOf: context.asOf || '', variables: context.formulaVariables });
     }
     return null;
   };
@@ -242,7 +256,34 @@ function withinScope(items, resolveScope, employee, onDropped) {
  * inside `computeEmployeeLine` is what lets the suite assert the contract holds
  * without computing a whole payroll to find out.
  */
-export function runtimeFieldsFor({ employee = {}, pay = {}, attendance = {}, context = {}, override = {}, rates = {} } = {}) {
+/** Values the payroll transaction shares with mapped formulas once the step that works them out has run. */
+const SHARED_STEP_FIELDS = new Set(["bonus_tax_ceiling","ewt_rate","take_home_base","minimum_take_home_rate","sss_ceiling","sss_rate","philhealth_ceiling","philhealth_rate","hdmf_ceiling","hdmf_rate","tax_rate","tax_offset","target_net_pay","forecasted_annual_income","previous_employer_taxable","previous_employer_tax_withheld","de_minimis_ceiling","other_deductions","loan_amortizations","old_daily_rate","new_daily_rate","working_days"]);
+
+/**
+ * Maternity benefit days in this cut-off (3 Dec 2026): the days of the employee's approved or reimbursed claims in the
+ * SSS Maternity and Sickness register (105, 120 or 60 days from the leave start) that fall between the period start and end.
+ */
+export function maternityDaysInPeriod(claims = [], employee = {}, transaction = {}) {
+  const start = toIsoDate(transaction.periodStart);
+  const end = toIsoDate(transaction.periodEnd);
+  if (!start || !end) return 0;
+  const DAY = 86400000;
+  return claims
+    .filter(row => ['Approved', 'Reimbursed'].includes(row.status))
+    .filter(row => String(row.benefitType || '').startsWith('Maternity'))
+    .filter(row => String(row.employee || '').startsWith(employee.code || '#none#') || (row.employeeId && row.employeeId === employee.employeeId))
+    .reduce((total, row) => {
+      const claimStart = toIsoDate(row.startDate);
+      const days = number(row.days) || number(String(row.benefitType).match(/(\d+) days/)?.[1]);
+      if (!claimStart || !days) return total;
+      const claimEnd = new Date(Date.parse(claimStart) + (days - 1) * DAY).toISOString().slice(0, 10);
+      const from = claimStart > start ? claimStart : start;
+      const to = claimEnd < end ? claimEnd : end;
+      return total + (to >= from ? Math.round((Date.parse(to) - Date.parse(from)) / DAY) + 1 : 0);
+    }, 0);
+}
+
+export function runtimeFieldsFor({ employee = {}, pay = {}, attendance = {}, context = {}, override = {}, rates = {}, transaction = {} } = {}) {
   const overtimeHours = Object.values(attendance.overtimeByType || {});
   return {
     monthly_basic: number(rates.monthlyRate),
@@ -254,6 +295,12 @@ export function runtimeFieldsFor({ employee = {}, pay = {}, attendance = {}, con
     work_hours: number(rates.workHours),
     ecola_amount: pay.mwe === 'Yes' ? number(pay.ecolaPerDay) : 0,
     days_worked: number(attendance.daysWorked),
+    // From the SSS Maternity and Sickness register: the approved claim's days in this cut-off.
+    maternity_days: maternityDaysInPeriod(context.registers?.sssBenefits || [], employee, transaction),
+    // Units of a per-day allowance (ERN-005 with its units bound to Payroll runtime): the days worked in the cut-off.
+    allowance_units: number(attendance.daysWorked),
+    // The statutory retirement days per year of the company's Retirement Pay policy.
+    retirement_days_per_year: number(context.policies?.retirement?.statutoryDays) || 22.5,
     absent_days: number(attendance.absentDays),
     late_minutes: number(attendance.tardinessMinutes),
     undertime_minutes: number(attendance.undertimeMinutes),
@@ -278,6 +325,10 @@ export function runtimeFieldsFor({ employee = {}, pay = {}, attendance = {}, con
     statutory_deductions: 0,
     taxable_income: 0,
     withholding_tax: 0,
+    // Shared by the step that works them out; the previous employer's figures come from the Employee Masterfile.
+    ...Object.fromEntries([...SHARED_STEP_FIELDS].map(key => [key, 0])),
+    previous_employer_taxable: number(employee.previousEmployer?.grossTaxableIncome),
+    previous_employer_tax_withheld: number(employee.previousEmployer?.taxWithheld),
   };
 }
 
@@ -322,16 +373,22 @@ function priceByBinding(item, resolveBound) {
  * for instance) the caller supplies the amount and the step still names the
  * code and its inputs.
  */
-function makeStepper(library, rounding = DEFAULT_ROUNDING) {
+function makeStepper(library, rounding = DEFAULT_ROUNDING, onInputs = null, linking = null) {
   const steps = [];
-  const record = ({ code, label, category, inputs = {}, amount, detail, source, evaluate = true }) => {
-    const formula = computationByCode(code, library);
+  const record = ({ code, label, category, inputs = {}, amount, detail, source, evaluate = true, forecastFormula = '', forecastVersion = '', expression: forecastExpression = '' }) => {
+    const own = computationByCode(code, library);
+    // Computational Basis › Payroll amounts (16 Dec 2026): a formula P&A linked to this amount for the company, in
+    // force on the payout date, replaces the built-in computation. Locked amounts (statutory, tax, totals) never link.
+    const link = linking?.links?.[code];
+    const linked = link ? computationByCode(link.formulaCode, library) : null;
+    const formula = own;
     // The company's decimal places for this kind of pay item (Services Information › Rounding Off).
     const digits = placesForStep({ code, category: category || formula?.category }, rounding);
     // A value the step does not supply falls back to the default the formula
     // publishes for it — the night differential rate, a commission rate — so a
     // rate that moved out of an expression and into a parameter still computes.
     const values = { ...parameterDefaults(formula), ...inputs };
+    onInputs?.(inputs);
     let value = amount;
     let evaluated = false;
     let error = '';
@@ -363,7 +420,7 @@ function makeStepper(library, rounding = DEFAULT_ROUNDING) {
       // The date that chose this version, and which date it was (payout date, period start or end, cut-off).
       versionChosenBy: formula?.appliedBasis || '',
       versionChosenOn: formula?.appliedOn || '',
-      formulaOwner: formula ? (formula.scope === 'Client-specific' ? 'Client-specific' : formula.isBuiltIn === false ? 'Company-defined' : 'Atlas standard') : '',
+      formulaOwner: formula ? (formula.scope === 'Client-specific' ? 'Client-specific' : formula.isBuiltIn === false ? 'Company-defined' : 'Global Standard') : '',
       description: formula?.description || '',
       inputs: values,
       amount: roundTo(value ?? 0, digits),
@@ -371,7 +428,36 @@ function makeStepper(library, rounding = DEFAULT_ROUNDING) {
       fallbackReason: error,
       detail: detail || '',
       source: source || 'Computational Basis',
+      // The transaction's custom forecast formula, when this tax step used one (Annex C 3.i-j).
+      ...(forecastFormula ? { forecastFormula, forecastVersion, forecastExpression } : {}),
     };
+    if (link) {
+      const builtIn = step.amount;
+      const problem = reason => {
+        step.linkProblem = reason;
+        linking.onProblem?.({ severity: 'Warning', message: `${amountByCode(code)?.name || code}: the ${link.chosenForRun ? 'formula chosen for this transaction' : 'company formula'} ${link.formulaCode} could not be used (${reason}). The built-in computation was used.` });
+      };
+      if (!linked) problem(`${link.formulaCode} is not assigned to this company`);
+      else if (linked.notYetFrom) problem(`${link.formulaCode} takes effect on ${linked.notYetFrom}`);
+      else if (linked.status === 'Inactive') problem(`${link.formulaCode} is inactive`);
+      else {
+        const supplied = { ...(linking.runtime?.() || {}), ...values };
+        const extra = variableValuesFor(linked.expression, { variables: linking.variables, library, references: linking.references, steps, supplied, employee: linking.employee, context: linking.context, transaction: linking.transaction });
+        try {
+          if (extra.problems.length) throw new Error(extra.problems[0]);
+          const all = { ...extra.values, ...supplied };
+          const result = roundTo(evaluateExpression(linked.expression, all, { library }), digits);
+          Object.assign(step, {
+            amount: result, evaluated: true, builtInAmount: builtIn,
+            linkedFormula: linked.code, linkedVersion: linked.version || '', linkedFrom: link.chosenForRun ? 'This transaction' : link.effectiveDate, chosenForRun: Boolean(link.chosenForRun), choiceReason: link.reason || '',
+            expression: linked.expression, version: linked.version || '', description: linked.description || step.description,
+            inputs: Object.fromEntries(Object.entries(all).filter(([key]) => linked.expression.includes(`{{${key}}}`) || key in values)),
+            detail: `${linked.code} ${linked.name} (${link.chosenForRun ? 'chosen for this transaction' : `linked from ${link.effectiveDate}`}) instead of the built-in ${builtIn.toLocaleString(undefined, { maximumFractionDigits: 2 })}`,
+            source: 'Computational Basis link',
+          });
+        } catch (cause) { problem(cause.message); }
+      }
+    }
     steps.push(step);
     return step.amount;
   };
@@ -504,7 +590,8 @@ export function attendanceFor(timeLogs = [], employeeId, transaction, policy = n
   const countsAsOvertime = row => (policy && !policy.approvalRequired
     ? !['Rejected', 'Disapproved', 'Denied', 'Cancelled'].includes(row.overtimeStatus)
     : row.overtimeStatus === 'Approved');
-  rows.filter(row => countsAsOvertime(row) && number(row.overtimeHours) > 0).forEach(row => {
+  const overtimeRows = rows.filter(row => countsAsOvertime(row) && number(row.overtimeHours) > 0);
+  overtimeRows.forEach(row => {
     const type = row.overtimeType || 'Regular';
     overtimeByType[type] = round2((overtimeByType[type] || 0) + number(row.overtimeHours));
   });
@@ -526,12 +613,40 @@ export function attendanceFor(timeLogs = [], employeeId, transaction, policy = n
     undertimeMinutes: round2(sum(rows, row => row.undertimeMinutes)),
     overtimeByType,
     overtimeHours: round2(Object.values(overtimeByType).reduce((total, hours) => total + hours, 0)),
+    // Days with counted overtime or night-shift hours: a Per Day De Minimis meal ceiling is per such day.
+    overtimeDays: new Set(overtimeRows.map(row => String(row.date))).size,
     paidLeaveDays: leaveRows.filter(row => paidLeaveTypes.includes(row.leaveType)).length,
     unpaidLeaveDays: leaveRows.filter(row => !paidLeaveTypes.includes(row.leaveType)).length,
     leaveDays: leaveRows.length,
     rows,
     ...(policy ? { policy } : {}),
   };
+}
+
+/**
+ * Attendance uploaded to a transaction (Time & Attendance upload) replaces the punch figures it gives; a figure
+ * it leaves blank keeps the punch value. Uploaded overtime hours replace the punch overtime of that type.
+ */
+export function withUploadedAttendance(attendance, uploaded) {
+  if (!uploaded) return { ...attendance, source: 'Punch record' };
+  const next = { ...attendance, source: uploaded.source || 'Uploaded' };
+  ['daysWorked', 'absentDays', 'tardinessMinutes', 'undertimeMinutes', 'hoursWorked', 'paidLeaveDays', 'unpaidLeaveDays'].forEach(key => {
+    if (Number.isFinite(Number(uploaded[key])) && uploaded[key] !== undefined && uploaded[key] !== '') next[key] = Number(uploaded[key]);
+  });
+  if (uploaded.daysWorked !== undefined) next.daysPresent = Number(uploaded.daysWorked);
+  if (uploaded.paidLeaveDays !== undefined || uploaded.unpaidLeaveDays !== undefined) next.leaveDays = number(next.paidLeaveDays) + number(next.unpaidLeaveDays);
+  const overtimeByType = { ...(attendance.overtimeByType || {}) };
+  ['Regular', 'Rest Day', 'Holiday', 'Night Differential'].forEach(type => {
+    if (uploaded[type] === undefined || uploaded[type] === '') return;
+    if (Number(uploaded[type]) > 0) overtimeByType[type] = Number(uploaded[type]);
+    else delete overtimeByType[type];
+  });
+  next.overtimeByType = overtimeByType;
+  next.overtimeHours = round2(Object.values(overtimeByType).reduce((total, hours) => total + number(hours), 0));
+  // An upload gives hours, not days: its overtime days are its own column when given, else the hours in 8-hour days.
+  if (Number.isFinite(Number(uploaded.overtimeDays)) && uploaded.overtimeDays !== undefined && uploaded.overtimeDays !== '') next.overtimeDays = Number(uploaded.overtimeDays);
+  else if (next.overtimeHours !== number(attendance.overtimeHours)) next.overtimeDays = Math.ceil(next.overtimeHours / 8);
+  return next;
 }
 
 /* -------------------------------------------------------------- pay items */
@@ -702,7 +817,24 @@ export function earningItemsFor({ salary, registerEarnings = [], manual = [], tr
  * cleared or passed its end date stops collecting, so a settled item cannot
  * reappear on a later payroll.
  */
-export function collectionItemsFor({ salary, loanSchedules = [], registerDeductions = [], manual = [], transaction, employee, hierarchy = [], staggeredRequests = [], resolveBound = null, rounding = DEFAULT_ROUNDING }) {
+/**
+ * The Company Loan (Services Information > Payroll > Company Loan) an employee's loan answers to: the Active loan of the
+ * same name, else the first Active loan whose Company Loan Type matches the loan's type by its first word ("Emergency
+ * Loan" -> Emergency Loan; "Calamity Assistance" -> Calamity Loan). The Phase 1 loan request keeps its own Loan Type
+ * list, so the link is made here (10 Dec 2026). A government loan, or a type no company loan has, answers to none.
+ */
+export function configuredCompanyLoanFor(row = {}, companyLoans = []) {
+  if (row.loanType === 'Government Loan') return null;
+  const active = (companyLoans || []).filter(loan => loan?.name && (loan.status || 'Active') === 'Active');
+  const name = String(row.loanName || '').trim();
+  const exact = active.find(loan => String(loan.name).trim().toLowerCase() === name.toLowerCase());
+  if (exact) return exact;
+  const typeKey = value => String(value || '').trim().toLowerCase().split(/\s+/)[0] || '';
+  const key = typeKey(name);
+  return key ? active.find(loan => typeKey(loan.type) === key) || null : null;
+}
+
+export function collectionItemsFor({ salary, loanSchedules = [], registerDeductions = [], manual = [], transaction, employee, hierarchy = [], staggeredRequests = [], resolveBound = null, rounding = DEFAULT_ROUNDING, companyLoans = [] }) {
   const entryOf = (name, group) => hierarchy.find(row => row.name === name)
     || hierarchy.find(row => row.group === group && row.kind && name.toLowerCase().includes(row.kind.toLowerCase()));
   const rankOf = (name, group) => {
@@ -717,15 +849,16 @@ export function collectionItemsFor({ salary, loanSchedules = [], registerDeducti
   const payoutDate = toIsoDate(transaction.payoutDate);
 
   const companyDeductions = (salary?.companyDeductions || [])
-    .filter(row => number(row.totalBalance) > 0)
+    // An open-ended deduction (no Total, Number of Deductions or Principal, 11 Dec 2026) has no balance: its amount is taken every payroll until the End Date.
+    .filter(row => row.openEnded || number(row.totalBalance) > 0)
     .filter(row => !row.endDate || toIsoDate(row.endDate) >= payoutDate)
     .map(row => ({
       code: `DED-${String(row.deductionName || '').slice(0, 6).toUpperCase().replace(/\s/g, '')}`,
       name: row.deductionName,
       group: 'Deduction',
       kind: 'Company',
-      due: roundTo(Math.min(number(row.amountOfDeduction), number(row.totalBalance)), rounding.deductions),
-      outstanding: number(row.totalBalance),
+      due: roundTo(row.openEnded ? number(row.amountOfDeduction) : Math.min(number(row.amountOfDeduction), number(row.totalBalance)), rounding.deductions),
+      outstanding: row.openEnded ? number(row.amountOfDeduction) : number(row.totalBalance),
       rank: rankOf(row.deductionName, 'Deduction'),
       ...handlingOf(row.deductionName, 'Deduction'),
       source: 'Employee salary record',
@@ -755,6 +888,10 @@ export function collectionItemsFor({ salary, loanSchedules = [], registerDeducti
         && String(item.requestDetails?.eligibleDeduction || '').startsWith(row.transactionNumber || row.id)
         && requestAppliesToTransaction(item, transaction));
       const originalDue = roundTo(Math.min(number(row.deductionAmount), number(row.balance)), rounding.loans);
+      // Ranked and handled as the Company Loan it answers to, so the Company Loan Hierarchy places it.
+      const configured = configuredCompanyLoanFor(row, companyLoans);
+      const rankName = configured?.name || row.loanName;
+      const linked = configured && configured.name !== row.loanName ? ` · ${[configured.code, configured.name].filter(Boolean).join(' ')}` : '';
       return {
         code: row.transactionNumber || row.id,
         name: row.loanName,
@@ -763,10 +900,11 @@ export function collectionItemsFor({ salary, loanSchedules = [], registerDeducti
         due: request ? staggeredDue(originalDue, request) : originalDue,
         originalDue,
         outstanding: number(row.balance),
-        rank: rankOf(row.loanName, 'Loan'),
-        ...handlingOf(row.loanName, 'Loan'),
+        rank: rankOf(rankName, 'Loan'),
+        ...handlingOf(rankName, 'Loan'),
+        configuredLoan: configured ? [configured.code, configured.name].filter(Boolean).join(' ') : '',
         authorised: row.authorityToDeduct ? row.authorityToDeduct.acknowledged !== false : true,
-        source: request ? `Approved Staggered Payment Request ${request.requestId}` : row.loanType === 'Government Loan' ? 'Government Loan Management' : 'Company Loan Management',
+        source: request ? `Approved Staggered Payment Request ${request.requestId}` : row.loanType === 'Government Loan' ? 'Government Loan Management' : `Company Loan Management${linked}`,
         staggeredRequestId: request?.requestId || '',
       };
     });
@@ -957,7 +1095,26 @@ export function applyTakeHomePolicy({
 export function computeEmployeeLine({ employee, transaction, context }) {
   const library = context.computations || seedComputations();
   const rounding = context.rounding || DEFAULT_ROUNDING;
-  const { steps, record } = makeStepper(library, rounding);
+  // Values a step works out (statutory rates and ceilings, tax rate and offset, take-home base, de minimis ceiling…)
+  // are shared with mapped formulas as soon as that step has run, and are 0 until then.
+  const shared = {};
+  let liveRuntime = null;
+  const shareStepValues = values => Object.entries(values || {}).forEach(([key, value]) => {
+    if (!SHARED_STEP_FIELDS.has(key) || !Number.isFinite(Number(value))) return;
+    shared[key] = Number(value);
+    if (liveRuntime) liveRuntime[key] = Number(value);
+  });
+  // Formulas P&A linked to payroll amounts for this company (Computational Basis › Payroll amounts).
+  const linkProblems = [];
+  // A formula P&A chose on the transaction itself (Formulas in this run) wins over the company link, for this transaction only.
+  // Company assignment (17 Dec 2026): a formula that replaces a built-in is in force from its Effectivity Date for the
+  // employees of its Employee Group. Links saved before then (the retired Payroll amounts tab) still count until moved.
+  const payDay = transaction.payoutDate || transaction.periodEnd;
+  const linkMap = { ...linksInForce(context.formulaLinks || [], payDay), ...replacementsInForce(context.formulaReplacements || [], payDay, employee), ...runFormulaChoices(transaction) };
+  const { steps, record } = makeStepper(library, rounding, shareStepValues, Object.keys(linkMap).length ? {
+    links: linkMap, variables: context.formulaVariables || [], references: context.references || [], employee, context, transaction,
+    runtime: () => ({ ...shared, ...(liveRuntime || {}) }), onProblem: item => linkProblems.push(item),
+  } : null);
   const config = transaction.config || {};
   const override = (transaction.overrides || {})[employee.employeeId] || {};
   const pay = employee.payroll || {};
@@ -997,11 +1154,27 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   const shift = shiftFor(context.shiftAssignments, employee.employeeId, transaction.periodEnd);
   const workHours = number(shift?.workHours) || number(pay.workHoursPerDay) || number(timePolicyFor(context.serviceConfig?.timeAttendance, employee, toIsoDate(transaction.timekeepingEnd || transaction.periodEnd))?.coreHours) || number(config.workHoursPerDay) || 8;
   const monthlyRate = number(basicRecord.monthlyRate) || number(pay.monthlyRate);
+  const allocationTotal = round2(sum(employee.costAllocation || [], row => row.percentage));
+  if ((employee.costAllocation || []).length && allocationTotal !== 100) exceptions.push({ severity: 'Warning', message: allocationTotal < 100
+    ? `Cost Allocation totals ${allocationTotal}%. The other ${round2(100 - allocationTotal)}% stays on the Cost Center${employee.costCenter ? ` ${employee.costCenter}` : ''}.`
+    : `Cost Allocation totals ${allocationTotal}%. Each share is scaled down so they total 100%.` });
   if (!monthlyRate && employee.addedInMasterfile) exceptions.push({ severity: 'Warning', message: 'No basic pay yet. Enter it in Employee Masterfile › Payroll Items › Basic Pay.' });
+  // Annual rate (17 Dec 2026): monthly × 12 unless a company formula replaces it (for example monthly × 13). A
+  // monthly-paid employee's daily rate comes from it; a daily- or hourly-paid employee keeps the rate on their record.
+  // The step is printed only when a company formula replaces it, so a line without one reads as it always did.
+  const annualRate = !linkMap['RTE-001'] ? round2(monthlyRate * 12) : record({
+    code: 'RTE-001', label: 'Annual rate', category: 'Basic Pay', source: 'Employee salary record', evaluate: false,
+    amount: round2(monthlyRate * 12), inputs: { monthly_basic: monthlyRate, factor_days: factorDays, work_hours: workHours },
+    detail: `Monthly ${monthlyRate.toLocaleString()} × 12`,
+  });
+  const ownRate = ['Daily', 'Hourly'].includes(pay.payType);
+  const annualForDaily = ownRate ? monthlyRate * 12 : annualRate;
+  const annualChanged = round2(annualForDaily) !== round2(monthlyRate * 12);
   const dailyRate = record({
-    code: 'BAS-001', category: 'Basic Pay', source: 'Employee salary record',
-    inputs: { monthly_basic: monthlyRate, factor_days: factorDays },
-    detail: `Monthly ${monthlyRate.toLocaleString()} × 12 ÷ ${factorDays} factor days`,
+    code: 'BAS-001', category: 'Basic Pay', source: annualChanged ? 'Annual rate (company formula)' : 'Employee salary record',
+    inputs: { monthly_basic: monthlyRate, factor_days: factorDays, annual_rate: annualForDaily },
+    ...(annualChanged ? { evaluate: false, amount: annualForDaily / factorDays } : {}),
+    detail: !annualChanged ? `Monthly ${monthlyRate.toLocaleString()} × 12 ÷ ${factorDays} factor days` : `Annual rate ${round2(annualForDaily).toLocaleString()} ÷ ${factorDays} factor days`,
   });
   const hourlyRate = record({
     code: 'BAS-002', category: 'Basic Pay', inputs: { daily_rate: dailyRate, work_hours: workHours },
@@ -1030,7 +1203,9 @@ export function computeEmployeeLine({ employee, transaction, context }) {
 
   /* 2 — attendance -------------------------------------------------------- */
   const timePolicy = timePolicyFor(context.serviceConfig?.timeAttendance, employee, toIsoDate(transaction.timekeepingEnd || transaction.periodEnd));
-  const attendance = attendanceFor(context.timeLogs || [], employee.employeeId, transaction, timePolicy);
+  const fromPunches = attendanceFor(context.timeLogs || [], employee.employeeId, transaction, timePolicy);
+  const attendance = withUploadedAttendance(fromPunches, override.attendance);
+  if (override.attendance) exceptions.push({ severity: 'Info', message: `Time & Attendance uploaded to this transaction (${override.attendance.source || 'upload'}) replaces the punch record for the figures it gives.` });
   if (timePolicy && attendance.rows.length) {
     exceptions.push({ severity: 'Info', message: `Attendance measured against ${timePolicy.sources.join(', ')} (${timePolicy.name}): ${timePolicy.flexible ? `flexible, ${timePolicy.coreHours} core hours` : `${String(Math.floor(timePolicy.start / 60)).padStart(2, '0')}:${String(timePolicy.start % 60).padStart(2, '0')}–${String(Math.floor(timePolicy.end / 60)).padStart(2, '0')}:${String(timePolicy.end % 60).padStart(2, '0')}, ${timePolicy.graceMinutes} grace minutes`}, ${timePolicy.breakMinutes} break minutes, rounding ${timePolicy.roundingRule}.` });
   }
@@ -1109,7 +1284,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
         detail: `New basic pay effective ${change.effectiveDate}: ${days} working ${days === 1 ? 'day' : 'days'} × the daily rate difference of ₱${round2(daily(change.newRates) - daily(change.oldRates)).toLocaleString()}`,
         source: 'Employee Masterfile Basic Pay',
       });
-      adjustmentEarnings.push({ code: 'ERN-005', name: 'Basic Pay Adjustment', classification: 'Taxable Allowance', amount, source: 'Employee Masterfile Basic Pay', detail: `${days} working days from ${change.effectiveDate}` });
+      adjustmentEarnings.push({ code: 'BAS-005', name: 'Basic Pay Adjustment', classification: 'Taxable Allowance', amount, source: 'Employee Masterfile Basic Pay', detail: `${days} working days from ${change.effectiveDate}` });
     }
   }
 
@@ -1149,12 +1324,32 @@ export function computeEmployeeLine({ employee, transaction, context }) {
 
   const overtimeEarnings = [];
   const overtimeSetup = overtimeMultipliersFor(context.serviceConfig?.overtime, employee, transaction.payoutDate);
+  // A formula mapped on a configuration (Overtime, Variable Allowances, Benefits & Leave) prices that item in this run,
+  // with the item's own figures (its hours, rate or days) added to what the payroll run supplies.
+  const boundWith = (extra, ...keys) => boundResolverFor(context, {
+    ...runtimeFieldsFor({ employee, pay, attendance, context, override, transaction, rates: { monthlyRate, basicPay, dailyRate, hourlyRate, factorDays, workHours } }),
+    ...shared,
+    ...(liveRuntime || {}),
+    ...extra,
+  }, employee)(...keys);
+  const recordBound = (bound, label, category) => record({
+    code: bound.code, label, category, inputs: bound.values,
+    detail: `${label} computed from its mapped formula · ${(bound.entries || []).map(entry => `${entry.token} ← ${entry.source}`).join('; ')}`,
+    source: 'Services Information binding',
+  });
   if (pay.overtimeClassification !== 'Exempt' && config.computeOvertimeAdjustment !== false) {
     Object.entries(attendance.overtimeByType).forEach(([type, hours]) => {
       // The run's own rate, else the company's Overtime Rate Management for this employee, else the standard one.
       const multiplier = [config.overtimeRates?.[type], overtimeSetup[type], OT_MULTIPLIERS[type], 1.25].map(Number).find(value => Number.isFinite(value) && value > 0);
       const code = type === 'Night Differential' ? 'ERN-003' : type === 'Holiday' ? 'ERN-006' : 'ERN-002';
-      const amount = code === 'ERN-006'
+      const setupRecord = overtimeRecordFor(context.serviceConfig?.overtime, employee, transaction.payoutDate, type);
+      const bound = setupRecord?.computationCode
+        ? boundWith({ hourly_rate: rateHourly, ot_hours: hours, ot_rate: multiplier, night_hours: hours, holiday_hours: hours, holiday_rate: multiplier }, setupRecord.code, setupRecord.name)
+        : null;
+      if (bound && !bound.resolved && !bound.outOfScope) exceptions.push({ severity: 'Warning', message: `Overtime — ${type}: ${bound.problem} The built-in overtime computation was used.` });
+      const amount = bound?.resolved
+        ? recordBound(bound, `Overtime — ${type}`, 'Earnings')
+        : code === 'ERN-006'
         ? record({ code, category: 'Earnings', inputs: { hourly_rate: rateHourly, holiday_hours: hours, holiday_rate: multiplier }, detail: `${hours} holiday overtime hours at ${multiplier}×`, source: 'Timekeeping punch record' })
         : record({ code, category: 'Earnings', inputs: { hourly_rate: rateHourly, ot_hours: hours, ot_rate: multiplier, ...(code === 'ERN-003' ? { night_hours: hours } : {}) }, detail: `${hours} approved ${type.toLowerCase()} overtime hours at ${multiplier}×`, source: 'Timekeeping punch record' });
       overtimeEarnings.push({ code: `OT-${type.slice(0, 3).toUpperCase()}`, name: `Overtime — ${type}`, classification: 'Taxable Allowance', amount, hours, multiplier, source: 'Timekeeping' });
@@ -1166,9 +1361,16 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   // totals are not known at earnings time — so a deduction bound to
   // `{{gross_pay}}` reads the gross this line actually reached.
   const runtime = runtimeFieldsFor({
-    employee, pay, attendance, context, override,
+    employee, pay, attendance, context, override, transaction,
     rates: { monthlyRate, basicPay, dailyRate, hourlyRate, factorDays, workHours },
   });
+  Object.assign(runtime, shared);
+  // From the modules that own them, not from a separate reference source: the company's overtime and holiday
+  // multipliers (Overtime Configuration) and the statutory retirement days per year (Retirement Pay policy).
+  runtime.ot_rate = Number(overtimeSetup.Regular) > 0 ? Number(overtimeSetup.Regular) : runtime.ot_rate;
+  runtime.holiday_rate = Number(overtimeSetup.Holiday) > 0 ? Number(overtimeSetup.Holiday) : runtime.holiday_rate;
+  runtime.retirement_days_per_year = number(context.policies?.retirement?.statutoryDays) || 22.5;
+  liveRuntime = runtime;
   const resolveBound = boundResolverFor(context, runtime, employee);
   const resolveScope = scopeResolverFor(context);
   // A configuration that does not cover this employee is reported once, on the
@@ -1210,10 +1412,14 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       const reference = (context.variableAllowances || []).find(item => item.code === row.code || item.name === row.code);
       const hours = row.hours === '' || row.hours === undefined || row.hours === null ? number(attendance.hoursWorked) : number(row.hours);
       const rate = number(row.rate);
+      const name = reference?.name || row.code;
+      const setup = (context.serviceConfig?.allowances || []).find(item => item.computationCode && (item.status || 'Active') === 'Active' && (item.code === row.code || item.name === name || item.name === row.code));
+      const bound = setup ? boundWith({ allowance_units: hours, allowance_unit_rate: rate, hours_worked: hours }, setup.code, setup.name) : null;
+      if (bound && !bound.resolved && !bound.outOfScope) exceptions.push({ severity: 'Warning', message: `${name}: ${bound.problem} The hours × rate amount was used.` });
       return {
-        code: reference?.code || row.code, name: reference?.name || row.code,
+        code: reference?.code || row.code, name,
         classification: reference && reference.taxable === 'No' ? 'Non-taxable' : 'Taxable Allowance',
-        amount: roundTo(rate * hours, rounding.earnings), hours, rate, source: 'Variable allowance (hourly)',
+        amount: bound?.resolved ? roundTo(recordBound(bound, name, 'Earnings'), rounding.earnings) : roundTo(rate * hours, rounding.earnings), hours, rate, source: bound?.resolved ? 'Variable allowance (mapped formula)' : 'Variable allowance (hourly)',
         detail: `${hours} ${hours === 1 ? 'hour' : 'hours'} × ₱${rate.toLocaleString()} per hour${row.hours === '' || row.hours === undefined || row.hours === null ? ' (hours from Timekeeping)' : ''}`,
       };
     })
@@ -1263,24 +1469,41 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   const deMinimisItems = configuredForRun.filter(item => item.classification === 'De Minimis'
     && !(config.zeroVariableAllowance && item.source === 'Employee salary record' && item.classification === 'Taxable Allowance'));
   // Used Threshold before this payroll: what earlier payrolls paid under the benefit, counted per the Threshold Basis
-  // (the year for Annual, the month for Monthly, nothing for Per Payroll). Earlier payrolls are recorded under the
-  // benefit; ones saved before that are recorded under the earning's name, so those names are added too.
+  // (the year for Annual, the half year for Semi-Annual, the month for Monthly, nothing for
+  // Daily). Earlier payrolls are recorded under the benefit; ones saved before that are recorded under the
+  // earning's name, so those names are added too.
   // Without any record it is estimated from the monthly amounts of the earnings sharing the benefit.
   const priorUsed = (benefit, basis) => {
-    if (basis === 'Per Payroll') return 0;
+    if (basis === 'Daily') return 0;
     if (!context.deMinimisUsed) {
       if (basis === 'Monthly') return 0;
+      const monthsBefore = basis === 'Semi-Annual' ? (monthIndex - 1) % 6 : monthIndex - 1;
       return round2(deMinimisItems.filter(other => benefitOf(other) === benefit)
-        .reduce((sum, other) => sum + number(other.monthlyAmount) * Math.max(0, monthIndex - 1), 0));
+        .reduce((sum, other) => sum + number(other.monthlyAmount) * Math.max(0, monthsBefore), 0));
     }
     const names = new Set([benefit, ...deMinimisItems.filter(other => benefitOf(other) === benefit).map(other => other.name),
       ...(context.serviceConfig?.earnings || []).filter(row => row.deMinimisBenefit === benefit).map(row => row.name)]);
     const month = String(toIsoDate(transaction.periodEnd)).slice(0, 7);
     return round2([...names].reduce((sum, name) => {
       const paid = context.deMinimisUsed[`${employee.employeeId}|${name}`];
-      return sum + (!paid ? 0 : basis === 'Monthly' ? number(paid.months?.[month]) : number(paid.year));
+      if (!paid) return sum;
+      if (basis === 'Monthly') return sum + number(paid.months?.[month]);
+      if (basis === 'Semi-Annual') return sum + Object.entries(paid.months || {}).filter(([key]) => semesterOf(key) === semesterOf(month)).reduce((total, [, value]) => total + number(value), 0);
+      return sum + number(paid.year);
     }, 0));
   };
+  // A % of Minimum Wage ceiling uses the daily minimum wage of the place on the employee's Basic Pay on the
+  // period end; a Per Day ceiling is times the days with overtime or night-shift hours in the payroll.
+  const mweRows = context.registers?.mweRates?.length ? context.registers.mweRates
+    : MWE_RATE_ROWS.map(row => Object.fromEntries(MWE_COLUMNS.map((key, index) => [key, row[index]])));
+  // 14 Dec 2026: an employee who is not a minimum wage earner (MWE No on Basic Pay) uses the Region Wage beside the
+  // Office Location on the Employee Record; a minimum wage earner uses the place on Basic Pay.
+  const isMwe = String(pay.mwe || '').toLowerCase() === 'yes';
+  const wageFrom = !isMwe && pay.regionWage ? 'Region Wage on the Employee Record' : "Region and Locality Name on the employee's Basic Pay";
+  const minimumWage = ((!isMwe && pay.regionWage ? mweRateByCode(mweRows, pay.regionWage, toIsoDate(transaction.periodEnd)) : null)
+    || mweRateOn(mweRows, pay, toIsoDate(transaction.periodEnd)))?.dailyRate || 0;
+  const ceilingDays = number(attendance.overtimeDays);
+  let noWageWarned = false;
   // Within this payroll the earnings take from the shared threshold in Earning Code order.
   const deMinimisShare = new Map();
   const usedInRun = new Map();
@@ -1290,7 +1513,11 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     const basis = rule?.frequency || 'Annual';
     if (!usedInRun.has(benefit)) usedInRun.set(benefit, priorUsed(benefit, basis));
     const usedToDate = usedInRun.get(benefit);
-    const split = splitDeMinimis(deMinimisVersion, benefit, item.amount, usedToDate);
+    if (rule?.unit === DM_UNIT_PERCENT && !minimumWage && !noWageWarned) {
+      noWageWarned = true;
+      exceptions.push({ severity: 'Warning', message: `${benefit}: no minimum wage was found for the ${wageFrom}, so its ${rule.ceiling}% of minimum wage threshold is ₱0 and the whole amount is taxable.` });
+    }
+    const split = splitDeMinimis(deMinimisVersion, benefit, item.amount, usedToDate, { minimumWage, days: ceilingDays });
     usedInRun.set(benefit, round2(usedToDate + split.nonTaxable));
     deMinimisShare.set(item, { benefit, basis, usedToDate, split });
   });
@@ -1304,7 +1531,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     record({
       code: 'DMN-001', category: 'Benefits', amount: split.remaining ?? 0, evaluate: false,
       inputs: { de_minimis_ceiling: split.ceiling ?? 0, de_minimis_paid_ytd: usedToDate },
-      detail: `${item.name}${benefit !== item.name ? ` (${benefit})` : ''}: ₱${(split.ceiling ?? 0).toLocaleString()} ${basis.toLowerCase()} threshold less ₱${usedToDate.toLocaleString()} used ${basis === 'Monthly' ? 'this month' : basis === 'Per Payroll' ? 'in this payroll' : 'to date'}`,
+      detail: `${item.name}${benefit !== item.name ? ` (${benefit})` : ''}: ₱${(split.ceiling ?? 0).toLocaleString()} ${basis.toLowerCase()} threshold${split.rule?.unit === DM_UNIT_PERCENT ? ` (${split.rule.ceiling}% of ₱${minimumWage.toLocaleString()} minimum wage${basis === 'Daily' ? ` × ${ceilingDays} overtime/night-shift ${ceilingDays === 1 ? 'day' : 'days'}` : ''})` : basis === 'Daily' ? ` (₱${number(split.rule?.ceiling).toLocaleString()} × ${ceilingDays} overtime/night-shift ${ceilingDays === 1 ? 'day' : 'days'})` : ''} less ₱${usedToDate.toLocaleString()} used ${basis === 'Monthly' ? 'this month' : basis === 'Per Semester' ? 'this semester' : basis === 'Per Payroll' || basis === 'Daily' ? 'in this payroll' : 'to date'}`,
       source: 'De Minimis statutory table',
     });
     earnings.push({ ...item, deMinimisBenefit: benefit, amount: split.nonTaxable, ceiling: split.ceiling, usedToDate });
@@ -1438,14 +1665,27 @@ export function computeEmployeeLine({ employee, transaction, context }) {
         .filter(row => (context.serviceConfig?.leaveBenefits || []).find(item => item.name === row.leaveType || item.type === row.leaveType)?.cashConvertible !== 'No')
         .map(row => ({ leaveType: row.leaveType, days: number(row.available), source: 'HRM leave balance (final pay)' }))
       : [];
-    let nonTaxableDaysLeft = LEAVE_NON_TAXABLE_DAYS;
-    [...fromHrm, ...remaining, ...uploaded.map(row => ({ ...row, source: 'Uploaded' }))].forEach(row => {
+    // The company's record, or the statutory days (Unused Leave Conversion row of the De Minimis version in effect).
+    const leaveThreshold = leaveThresholdFor(context.serviceConfig?.leaveThreshold, toIsoDate(transaction.periodEnd), deMinimisLeaveDays(schedules.deMinimis));
+    const leaveDaysUsed = Number(context.leaveNonTaxableUsed?.[employee.employeeId]) || 0;
+    let nonTaxableDaysLeft = Math.max(0, leaveThreshold.days - leaveDaysUsed);
+    let thresholdNoted = false;
+    // 14 Dec 2026 (client): Vacation Leave takes the non-taxable days first, up to the threshold; the employee's other
+    // leaves follow in the order HRM lists them.
+    const vacationFirst = rows => [...rows.filter(row => isVacationLeave(row.leaveType)), ...rows.filter(row => !isVacationLeave(row.leaveType))];
+    vacationFirst([...fromHrm, ...remaining, ...uploaded.map(row => ({ ...row, source: 'Uploaded' }))]).forEach(row => {
       conversionPaid.push({ leaveType: row.leaveType, days: row.days, source: row.source });
       const setup = (context.serviceConfig?.leaveBenefits || []).find(item => item.name === row.leaveType || item.type === row.leaveType);
       const treatment = setup?.taxTreatment || 'Per statutory reference';
-      const amount = record({ code: 'FIN-001', label: `${row.leaveType} conversion`, category: 'Separation', inputs: { daily_rate: dailyRate, unused_leave_days: row.days }, detail: `${row.days} ${row.days === 1 ? 'day' : 'days'} of ${row.leaveType} converted at the daily rate (${row.source})`, source: row.source === 'Uploaded' ? 'Uploaded on the transaction' : 'HRM leave balance' });
+      const boundLeave = setup?.computationCode && (setup.status || 'Active') === 'Active' ? boundWith({ daily_rate: dailyRate, unused_leave_days: row.days }, setup.code, setup.name) : null;
+      if (boundLeave && !boundLeave.resolved && !boundLeave.outOfScope) exceptions.push({ severity: 'Warning', message: `${row.leaveType} conversion: ${boundLeave.problem} The built-in leave conversion was used.` });
+      const amount = boundLeave?.resolved ? recordBound(boundLeave, `${row.leaveType} conversion`, 'Separation') : record({ code: 'FIN-001', label: `${row.leaveType} conversion`, category: 'Separation', inputs: { daily_rate: dailyRate, unused_leave_days: row.days }, detail: `${row.days} ${row.days === 1 ? 'day' : 'days'} of ${row.leaveType} converted at the daily rate (${row.source})`, source: row.source === 'Uploaded' ? 'Uploaded on the transaction' : 'HRM leave balance' });
       const nonTaxableDays = treatment === 'Non-taxable' ? row.days : treatment === 'Taxable' ? 0 : Math.min(row.days, nonTaxableDaysLeft);
       nonTaxableDaysLeft = Math.max(0, nonTaxableDaysLeft - nonTaxableDays);
+      if (treatment === 'Per statutory reference' && !thresholdNoted) {
+        thresholdNoted = true;
+        exceptions.push({ severity: 'Info', message: `De Minimis leave threshold ${leaveThreshold.days} days a year${leaveThreshold.code ? ` (${leaveThreshold.code}; statutory ${leaveThreshold.statutoryDays} days)` : ' (statutory, Unused Leave Conversion)'}: Used Threshold ${leaveDaysUsed} ${leaveDaysUsed === 1 ? 'day' : 'days'} before this payroll.` });
+      }
       const nonTaxable = round2(amount * nonTaxableDays / row.days);
       const label = `Leave conversion — ${row.leaveType}`;
       if (nonTaxable > 0) earnings.push({ code: 'LVC-NT', name: nonTaxable < amount ? `${label} (non-taxable)` : label, classification: 'Non-taxable', amount: nonTaxable, days: nonTaxableDays, source: row.source });
@@ -1473,7 +1713,9 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       source: 'Bonus Threshold reference table',
     });
     // The order the bonuses use the threshold in is named on the transaction, so the trace shows which Bonus Hierarchy decided it.
-    if (config.bonusHierarchy !== undefined) record({ code: 'BON-004', category: 'Bonus', evaluate: false, inputs: {}, detail: config.bonusHierarchy ? `Bonuses use the threshold in the order of the ${config.bonusHierarchy} Bonus Hierarchy` : 'No Bonus Hierarchy in effect; bonuses use the threshold oldest first', source: config.bonusHierarchy ? `Bonus Hierarchy · ${config.bonusHierarchy}` : 'Bonus Hierarchy · none in effect' });
+    // 11 Dec 2026: no Bonus Hierarchy; the trace names the transaction's own order or oldest first. A transaction filed before keeps its hierarchy line.
+    if (config.bonusOrderSource) record({ code: 'BON-004', label: 'Bonus order', category: 'Bonus', evaluate: false, inputs: {}, detail: config.bonusOrderSource === 'transaction' ? `Bonuses use the threshold in the order set on this transaction: ${(config.bonusCeilingOrder || []).join(' › ')}` : `Bonuses use the threshold oldest Bonus Configuration first: ${(config.bonusCeilingOrder || []).join(' › ')}`, source: config.bonusOrderSource === 'transaction' ? 'Payroll transaction · bonus order' : 'Bonus Configuration · oldest first' });
+    else if (config.bonusHierarchy !== undefined) record({ code: 'BON-004', label: 'Bonus order', category: 'Bonus', evaluate: false, inputs: {}, detail: config.bonusHierarchy ? (Array.isArray(config.bonusOrder) ? `Bonuses use the threshold in the order set on this transaction (started from the ${config.bonusHierarchy} Bonus Hierarchy): ${(config.bonusCeilingOrder || []).join(' › ')}` : `Bonuses use the threshold in the order of the ${config.bonusHierarchy} Bonus Hierarchy`) : 'No Bonus Hierarchy in effect; bonuses use the threshold oldest first', source: config.bonusHierarchy ? `Bonus Hierarchy · ${config.bonusHierarchy}` : 'Bonus Hierarchy · none in effect' });
     let available = remainingCeiling;
     // The Bonus Threshold Order reference table decides which bonus uses the
     // non-taxable ceiling first; types it does not list keep their run order.
@@ -1572,6 +1814,13 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     ? rateContribution(schedules.philhealth, statutoryBasis) : { employee: 0, employer: 0, bracket: null };
   const pagibig = computeStatutory && agencies.pagibig && pay.withHdmf === 'Yes' && !onHoldWithoutContributions
     ? rateContribution(schedules.pagibig, statutoryBasis) : { employee: 0, employer: 0, bracket: null };
+  const tableCeiling = version => Math.max(0, ...((version?.rows || []).map(row => number(row.maximum)).filter(value => Number.isFinite(value) && value > 0 && value < 1e9)), ...((version?.rows || []).map(row => number(row.minimum))));
+  shareStepValues({
+    sss_ceiling: Math.max(0, ...((schedules.sss?.rows || []).map(row => number(row.totalMsc ?? row.mscRegular)))),
+    sss_rate: sss.bracket && number(sss.bracket.totalMsc ?? sss.bracket.mscRegular) > 0 ? round2(sss.employee / number(sss.bracket.totalMsc ?? sss.bracket.mscRegular) * 10000) / 10000 : 0,
+    philhealth_ceiling: tableCeiling(schedules.philhealth),
+    hdmf_ceiling: tableCeiling(schedules.pagibig),
+  });
 
   // The employee and employer shares are switched on separately: a run may
   // collect only the employee's share, or book only the employer's.
@@ -1644,9 +1893,9 @@ export function computeEmployeeLine({ employee, transaction, context }) {
   const voluntaryHdmf = computeStatutory && pay.withHdmf === 'Yes'
     ? round2(Math.max(0, number(pay.hdmfEmployeeContribution) - pagibig.employee) * collectStatutory) : 0;
 
-  if (statutoryLine.sssEmployee) record({ code: 'GOV-001', category: 'Government', amount: statutoryLine.sssEmployee, evaluate: false, inputs: { monthly_basic: statutoryBasis, sss_msc: sss.bracket?.mscRegular ?? 0 }, detail: `MSC ₱${(sss.bracket?.totalMsc ?? 0).toLocaleString()} → EE ₱${sss.employee} monthly${collectStatutory < 1 ? `, ${Math.round(collectStatutory * 100)}% collected this cutoff` : ''}`, source: 'SSS contribution table' });
-  if (statutoryLine.philhealthEmployee) record({ code: 'GOV-002', category: 'Government', amount: statutoryLine.philhealthEmployee, evaluate: false, inputs: { monthly_basic: statutoryBasis, philhealth_rate: number(philhealth.bracket?.eeRate) / 100 }, detail: `Premium ${philhealth.bracket?.unit === 'Percentage (%)' ? `${philhealth.bracket.eeRate}% of ₱${statutoryBasis.toLocaleString()}` : 'at the bracket amount'} → EE ₱${philhealth.employee} monthly`, source: 'PhilHealth contribution table' });
-  if (statutoryLine.hdmfEmployee) record({ code: 'GOV-003', category: 'Government', amount: statutoryLine.hdmfEmployee, evaluate: false, inputs: { monthly_basic: statutoryBasis, hdmf_rate: number(pagibig.bracket?.eeRate) / 100 }, detail: `EE ₱${pagibig.employee} monthly on compensation capped by the active table`, source: 'Pag-IBIG contribution table' });
+  if (statutoryLine.sssEmployee) record({ code: 'GOV-001', category: 'Government', amount: statutoryLine.sssEmployee, evaluate: false, inputs: { monthly_basic: statutoryBasis, sss_msc: number(sss.bracket?.totalMsc ?? sss.bracket?.mscRegular), sss_ceiling: Math.max(0, ...((schedules.sss?.rows || []).map(row => number(row.totalMsc ?? row.mscRegular)))), sss_rate: number(sss.bracket?.totalMsc ?? sss.bracket?.mscRegular) > 0 ? round2(sss.employee / number(sss.bracket.totalMsc ?? sss.bracket.mscRegular) * 10000) / 10000 : 0 }, detail: `SSS uses the contribution bracket, not the formula: MSC ₱${(sss.bracket?.totalMsc ?? 0).toLocaleString()} (regular ₱${number(sss.bracket?.mscRegular).toLocaleString()} + MPF ₱${Math.max(0, number(sss.bracket?.totalMsc) - number(sss.bracket?.mscRegular)).toLocaleString()}) → EE ₱${sss.employee} monthly${collectStatutory < 1 ? `, ${Math.round(collectStatutory * 100)}% collected this cutoff` : ''}`, source: 'SSS contribution table' });
+  if (statutoryLine.philhealthEmployee) record({ code: 'GOV-002', category: 'Government', amount: statutoryLine.philhealthEmployee, evaluate: false, inputs: { monthly_basic: statutoryBasis, philhealth_ceiling: tableCeiling(schedules.philhealth), philhealth_rate: number(philhealth.bracket?.eeRate) / 100 }, detail: `Premium ${philhealth.bracket?.unit === 'Percentage (%)' ? `${philhealth.bracket.eeRate}% of ₱${statutoryBasis.toLocaleString()}` : 'at the bracket amount'} → EE ₱${philhealth.employee} monthly`, source: 'PhilHealth contribution table' });
+  if (statutoryLine.hdmfEmployee) record({ code: 'GOV-003', category: 'Government', amount: statutoryLine.hdmfEmployee, evaluate: false, inputs: { monthly_basic: statutoryBasis, hdmf_ceiling: tableCeiling(schedules.pagibig), hdmf_rate: number(pagibig.bracket?.eeRate) > 0 ? number(pagibig.bracket.eeRate) / 100 : (Math.min(statutoryBasis, tableCeiling(schedules.pagibig) || statutoryBasis) > 0 ? round2(pagibig.employee / Math.min(statutoryBasis, tableCeiling(schedules.pagibig) || statutoryBasis) * 10000) / 10000 : 0) }, detail: `EE ₱${pagibig.employee} monthly on compensation capped by the active table`, source: 'Pag-IBIG contribution table' });
   if (!computeStatutory) record({ code: 'GOV-001', label: 'Allowable deductions not computed', category: 'Government', amount: 0, evaluate: false, inputs: {}, detail: 'Compute Allowable Deduction is off for this run', source: 'Transaction configuration' });
   if (computeStatutory && pay.withHdmf === 'No') exceptions.push({ severity: 'Info', message: pay.hdmfHeld ? `Pag-IBIG is on hold from ${pay.hdmfHeld} in the Employee Masterfile (HDMF Contribution), so no HDMF contribution was computed.` : 'Pag-IBIG is switched off in this employee\'s 201 file, so no HDMF contribution was computed.' });
 
@@ -1680,6 +1929,14 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       inputs: { gross_pay: round2(taxableGross + nonTaxableEarnings + nonTaxableBonus), non_taxable_earnings: round2(nonTaxableEarnings + nonTaxableBonus), statutory_deductions: statutoryEmployee },
       detail: attendanceDeduction ? `Taxable gross (after ₱${attendanceDeduction.toLocaleString()} absences, tardiness and undertime) less non-taxable earnings and the employee statutory share` : 'Taxable gross less non-taxable earnings and the employee statutory share',
     });
+    // Annex C 3.i-j (16 Dec 2026): Tax Formula Type Custom Forecast Formula. The chosen formula works out the employee's
+    // projected taxable income for the year; the BIR annual tax table still works out the tax on it, less what was
+    // withheld, spread over this and the payrolls left in the payroll calendar year. If it cannot compute, the
+    // government table is used and a Warning says so.
+    const forecastPlan = (config.taxFormulaType === 'Custom Forecast Formula' && !eligibility.finalPay && !config.annualizeTax && !['Direct', 'Expanded', 'Final'].includes(pay.taxType))
+      ? customForecastFor({ code: config.forecastFormula, library, context, employee, transaction, steps, taxableIncome, runtime: { ...shared, ...(liveRuntime || {}) } })
+      : null;
+    if (forecastPlan && !forecastPlan.ok) exceptions.push({ severity: 'Warning', message: `The custom forecast formula ${config.forecastFormula || ''} could not be used (${forecastPlan.reason}). The government tax table was used.` });
     if (pay.taxType === 'Direct') {
       // A flat percentage the employee's own record names, on the period's taxable income.
       const rate = Math.max(0, number(pay.directTaxRate)) / 100;
@@ -1688,6 +1945,21 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       taxBasis = `Direct ${round2(rate * 100)}% (employee tax type)`;
       record({ code: 'TAX-002', label: 'Direct withholding tax', category: 'Tax', amount: withholdingTax, evaluate: false, inputs: { taxable_income: taxableIncome, tax_rate: rate }, detail: `${round2(rate * 100)}% of ₱${taxableIncome.toLocaleString()}`, source: 'Employee tax type' });
       if (!rate) exceptions.push({ severity: 'Warning', message: 'The employee tax type is Direct but no direct tax rate is on the 201 file, so no tax was withheld.' });
+    } else if (forecastPlan?.ok) {
+      const previous = employee.previousEmployer || {};
+      const { projected, periodsLeft, formula } = forecastPlan;
+      shareStepValues({ forecasted_annual_income: projected });
+      const due = graduatedTax(schedules.annualTax, projected, 'Annual').tax;
+      const alreadyWithheld = round2(number(employee.ytd?.taxWithheld) + number(previous.taxWithheld));
+      taxTableUsed = schedules.annualTax;
+      withholdingTax = round2(Math.max(0, due - alreadyWithheld) / periodsLeft);
+      taxBasis = `Custom forecast formula ${formula.code} (projected year, BIR annual table, spread over the payrolls left)`;
+      record({
+        code: 'TAX-002', label: 'Withholding tax (custom forecast formula)', category: 'Tax', amount: withholdingTax, evaluate: false,
+        inputs: { ...forecastPlan.inputs, forecasted_annual_income: projected, withholding_tax: alreadyWithheld, tax_schedule_periods: periodsLeft },
+        detail: `${formula.code} ${formula.name}: projected taxable ₱${projected.toLocaleString()} → annual tax ₱${due.toLocaleString()} less ₱${alreadyWithheld.toLocaleString()} withheld, over ${periodsLeft} ${periodsLeft === 1 ? 'payroll' : 'payrolls'}`,
+        source: 'BIR annual tax table', forecastFormula: formula.code, forecastVersion: formula.version || '', expression: formula.expression,
+      });
     } else if (pay.taxType === 'Annualized' && !eligibility.finalPay && !config.annualizeTax) {
       // Project the year from what has been earned and withheld plus this period's income for
       // every period left, take the annual table's tax, and spread what remains over those periods.
@@ -1695,6 +1967,8 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       const perYear = PERIODS_PER_YEAR[transaction.paymentMode] || 24;
       const periodsLeft = Math.max(1, perYear - periodNumberOf(transaction) + 1);
       const projected = round2(number(employee.ytd?.taxableEarnings) + number(previous.grossTaxableIncome) + taxableIncome * periodsLeft);
+      // 11 Dec 2026: the projected year is the Forecasted annual income a bound TAX-009/TAX-010 reads (it was shared only at year end).
+      shareStepValues({ forecasted_annual_income: projected });
       const due = graduatedTax(schedules.annualTax, projected, 'Annual').tax;
       const alreadyWithheld = round2(number(employee.ytd?.taxWithheld) + number(previous.taxWithheld));
       taxTableUsed = schedules.annualTax;
@@ -1723,8 +1997,9 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       withholdingTax = round2(taxableIncome * rate);
       taxBasis = `${expanded ? 'Expanded withholding' : 'Final tax'} ${round2(rate * 100)}% (${atc})`;
       record({
-        code: 'TAX-002', label: expanded ? 'Expanded withholding tax' : 'Final withholding tax', category: 'Tax', amount: withholdingTax, evaluate: false,
-        inputs: { taxable_income: taxableIncome, tax_rate: rate },
+        // Final tax and expanded withholding are their own formulas in the library (TAX-005, TAX-006), not graduated withholding (TAX-002).
+        code: expanded ? 'TAX-006' : 'TAX-005', label: expanded ? 'Expanded withholding tax' : 'Final withholding tax', category: 'Tax', amount: withholdingTax, evaluate: false,
+        inputs: { taxable_income: taxableIncome, tax_rate: rate, ...(expanded ? { ewt_rate: rate } : {}) },
         detail: `${round2(rate * 100)}% of ₱${taxableIncome.toLocaleString()} under ATC ${atc}`,
         source: 'Employee tax information',
       });
@@ -1733,6 +2008,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       // employer data, against the annual table, less what was already withheld.
       const previous = employee.previousEmployer || {};
       const annualTaxable = round2(number(employee.ytd?.taxableEarnings) + taxableIncome + number(previous.grossTaxableIncome));
+      shareStepValues({ forecasted_annual_income: annualTaxable });
       const due = graduatedTax(schedules.annualTax, annualTaxable, 'Annual').tax;
       taxTableUsed = schedules.annualTax;
       const alreadyWithheld = round2(number(employee.ytd?.taxWithheld) + number(previous.taxWithheld));
@@ -1894,7 +2170,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     registerDeductions: (context.registers?.deductions) || [],
     manual: [...(override.deductions || []), ...corrections.deductions],
     transaction, employee, hierarchy: context.hierarchy || [], staggeredRequests: context.staggeredRequests || [],
-    resolveBound, rounding,
+    resolveBound, rounding, companyLoans: context.serviceConfig?.loans || [],
   }), resolveScope, employee, outOfScope);
   collections.forEach(item => recordBinding(item, 'Deductions'));
   collections.filter(item => item.authorised === false).forEach(item => {
@@ -1925,9 +2201,18 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       const basis = fund.basis === 'Gross Pay' ? grossPay : basicPay;
       return { code: fund.code, name: fund.name, fundType: fund.fundType, basis: fund.basis || 'Basic Pay', basisAmount: round2(basis), employeeRate: number(fund.employeeRate), employerRate: number(fund.employerRate), employee: round2(basis * number(fund.employeeRate) / 100), employer: round2(basis * number(fund.employerRate) / 100) };
     });
-  funds.filter(fund => fund.employee > 0).forEach(fund => {
-    collectible.push({ code: fund.code, name: `${fund.name} (employee share)`, group: 'Deduction', kind: 'Fund', due: fund.employee, outstanding: fund.employee, rank: 45, canAdjust: false, source: 'Payroll Controls' });
-    record({ code: fund.code, label: `${fund.name} — employee ${fund.employeeRate}%, employer ${fund.employerRate}%`, category: 'Deductions', amount: fund.employee, evaluate: false, inputs: { fund_basis: fund.basisAmount }, detail: `${fund.employeeRate}% of ${fund.basis} withheld; employer accrues ₱${fund.employer.toLocaleString()}`, source: 'Payroll Controls' });
+  // The trace prints the library formula for the fund type (BEN-002 provident, BEN-003 pension) for reference only:
+  // the amounts come from the fund's own basis and employee and employer rates in Payroll Controls (3 Dec 2026).
+  const FUND_FORMULA = { 'Provident Fund': ['BEN-002', 'provident_rate'], 'Pension Fund': ['BEN-003', 'pension_rate'] };
+  funds.filter(fund => fund.employee > 0 || fund.employer > 0).forEach(fund => {
+    const [formulaCode, rateField] = FUND_FORMULA[fund.fundType] || [fund.code, 'fund_rate'];
+    if (fund.employee > 0) collectible.push({ code: fund.code, name: `${fund.name} (employee share)`, group: 'Deduction', kind: 'Fund', due: fund.employee, outstanding: fund.employee, rank: 45, canAdjust: false, source: 'Payroll Controls' });
+    record({
+      code: formulaCode, label: `${fund.code} ${fund.name} — employee ${fund.employeeRate}%, employer ${fund.employerRate}%`, category: 'Deductions', amount: fund.employee, evaluate: false,
+      inputs: { fund_basis: fund.basisAmount, [rateField]: round2(fund.employeeRate / 100 * 10000) / 10000, employer_rate: round2(fund.employerRate / 100 * 10000) / 10000 },
+      detail: `${fund.employee > 0 ? `${fund.employeeRate}% of ${fund.basis} withheld` : 'No employee share'}; employer accrues ₱${fund.employer.toLocaleString()} (${fund.employerRate}%). Payroll uses the fund's basis and rates; ${formulaCode} is shown for reference.`,
+      source: 'Payroll Controls',
+    });
   });
 
   /* 12 — take-home pay policy --------------------------------------------- */
@@ -2041,6 +2326,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
     division: employee.division,
     position: employee.position,
     costCenter: employee.costCenter,
+    costAllocation: employee.costAllocation || [],
     employeeGroup: employee.group,
     status: 'Computed',
     onHold: Boolean(eligibility.onHold),
@@ -2091,7 +2377,7 @@ export function computeEmployeeLine({ employee, transaction, context }) {
       const table = agency && schedules[agency]?.code ? { code: schedules[agency].code, effectiveDate: schedules[agency].effectiveDate } : null;
       return { ...step, rounding: 'Half up, 2 decimals', ...(table ? { referenceVersion: table } : {}) };
     }),
-    exceptions,
+    exceptions: [...exceptions, ...linkProblems.filter((item, index, all) => all.findIndex(other => other.message === item.message) === index)],
   };
 }
 
@@ -2179,7 +2465,7 @@ export function computationSnapshotFor(lines = [], context = {}) {
       version: step.version || formula?.version || '',
       expression: step.expression || formula?.expression || '',
       effectiveDate: step.effectiveDate || formula?.effectiveDate || '',
-      owner: step.formulaOwner || (formula?.scope === 'Client-specific' ? 'Client-specific' : formula?.isBuiltIn === false ? 'Company-defined' : 'Atlas standard'),
+      owner: step.formulaOwner || (formula?.scope === 'Client-specific' ? 'Client-specific' : formula?.isBuiltIn === false ? 'Company-defined' : 'Global Standard'),
       evaluated: Boolean(step.evaluated),
     });
   }));
@@ -2196,6 +2482,26 @@ export function computationSnapshotFor(lines = [], context = {}) {
  * Debits and credits are derived from the lines, so a recalculated run
  * restates the journal instead of leaving a stale one behind it.
  */
+/**
+ * A cost of one payroll line split by the employee's Cost Allocation (15 Dec 2026): one part per row, labelled
+ * '<Type>: <Name>'. Under 100% the rest stays on the Cost Center; over 100% the shares are scaled to 100%. The last
+ * part takes the rounding, so the parts always add up to the amount. Without allocation rows: one part, no label.
+ */
+export function costAllocationParts(line = {}, amount = 0) {
+  const rows = (line.costAllocation || []).filter(row => number(row.percentage) > 0);
+  const value = round2(amount);
+  if (!rows.length || !value) return [{ label: '', amount: value }];
+  const total = sum(rows, row => row.percentage);
+  const shares = rows.map(row => ({ label: `${row.type ? `${row.type}: ` : ''}${row.name}`, share: number(row.percentage) / Math.max(100, total) }));
+  if (total < 100) shares.push({ label: `Cost Center: ${String(line.costCenter || '').trim() || 'Not set'}`, share: (100 - total) / 100 });
+  let left = value;
+  return shares.map((part, index) => {
+    const partAmount = index === shares.length - 1 ? round2(left) : round2(value * part.share);
+    left = round2(left - partAmount);
+    return { label: part.label, amount: partAmount };
+  });
+}
+
 /** The part of a payroll line a GL Breakdown splits the journal by ('' for Total as a whole). */
 export function glBreakdownKey(line = {}, breakdown = '') {
   const value = field => String(line[field] || '').trim() || 'Not set';
@@ -2234,9 +2540,15 @@ export function journalFor(result, payCodes = [], serviceConfig = {}) {
   const post = (side, setup, itemName, line, amount, fallbackAccount, fallbackDescription) => {
     if (!setup?.glName) { add(side, fallbackAccount, fallbackDescription, amount); return; }
     const account = setup.subGlName ? `${setup.glName} › ${setup.subGlName}` : setup.glName;
+    // A cost (debit) of an employee with Cost Allocation is split by it; the GL Breakdown applies otherwise.
+    if (side === 'debit' && (line.costAllocation || []).length) {
+      costAllocationParts(line, amount).forEach(part => add(side, account, `${itemName} · ${part.label}`, part.amount));
+      return;
+    }
     const split = glBreakdownKey(line, setup.glBreakdown);
     add(side, account, split ? `${itemName} · ${split}` : itemName, amount);
   };
+  let allocatedEmployer = 0;
   (result.lines || []).filter(line => line.status === 'Computed').forEach(line => {
     let mapped = 0;
     (line.earnings || []).forEach(item => {
@@ -2252,7 +2564,12 @@ export function journalFor(result, payCodes = [], serviceConfig = {}) {
       mapped += number(item.amount);
     });
     // Basic pay and every earning or bonus with no GL of its own stay on salaries and wages.
-    add('debit', salaries, 'Salaries and wages', number(line.grossPay) - mapped);
+    costAllocationParts(line, number(line.grossPay) - mapped).forEach(part => add('debit', salaries, part.label ? `Salaries and wages · ${part.label}` : 'Salaries and wages', part.amount));
+    // The employer's statutory share is a cost too: split by the Cost Allocation where the employee has one.
+    if ((line.costAllocation || []).length && number(line.statutory?.employerTotal)) {
+      costAllocationParts(line, line.statutory.employerTotal).forEach(part => add('debit', '5300-100', `Employer statutory contributions · ${part.label}`, part.amount));
+      allocatedEmployer = round2(allocatedEmployer + number(line.statutory.employerTotal));
+    }
     let collected = 0;
     [['deductions', line.deductions], ['loans', line.loans]].forEach(([moduleKey, items]) => (items || []).forEach(item => {
       const setup = setupIn(moduleKey, item);
@@ -2269,7 +2586,7 @@ export function journalFor(result, payCodes = [], serviceConfig = {}) {
   const credits = mappedEntries.filter(entry => entry.credit);
   const entries = [
     ...(debits.length ? debits : [{ account: salaries, description: 'Salaries and wages', debit: totals.grossPay, credit: 0 }]),
-    { account: '5300-100', description: 'Employer statutory contributions', debit: totals.statutoryEmployer, credit: 0 },
+    { account: '5300-100', description: 'Employer statutory contributions', debit: round2(totals.statutoryEmployer - allocatedEmployer), credit: 0 },
     { account: '2110-100', description: 'Withholding tax payable', debit: 0, credit: round2(totals.withholdingTax + (totals.taxForecast || 0)) },
     { account: '2120-100', description: 'Statutory contributions payable (EE + ER)', debit: 0, credit: round2(totals.statutoryEmployee + totals.statutoryEmployer) },
     ...(credits.length || (result.lines || []).length ? credits : [{ account: '2130-100', description: 'Loan and deduction collections payable', debit: 0, credit: round2(totals.deductions + totals.loans) }]),
@@ -2340,4 +2657,36 @@ export function shiftFor(assignments = [], employeeId, periodEnd) {
     .filter(item => item.employeeId === employeeId && number(item.workHours) > 0)
     .filter(item => (!item.startDate || toIsoDate(item.startDate) <= at) && (!item.endDate || toIsoDate(item.endDate) >= at))
     .sort((left, right) => String(toIsoDate(right.startDate)).localeCompare(String(toIsoDate(left.startDate))))[0] || null;
+}
+
+/* ------------------------------------------------------ custom forecast formula */
+
+/**
+ * The projected taxable income for the year from the transaction's custom forecast formula (Annex C 3.i-j):
+ * { ok, projected, periodsLeft, inputs, formula } or { ok: false, reason }. The formula may read Atlas's payroll data,
+ * this payroll's taxable income and the variables P&A added (Year to date, Projected for the year and the rest).
+ */
+export function customForecastFor({ code, library = [], context = {}, employee, transaction = {}, steps = [], taxableIncome = 0, runtime = {} }) {
+  const formula = library.find(item => item.code === code);
+  if (!code) return { ok: false, reason: 'no formula is chosen' };
+  if (!formula) return { ok: false, reason: `${code} is not assigned to this company` };
+  if (formula.notYetFrom) return { ok: false, reason: `${code} takes effect on ${formula.notYetFrom}` };
+  if (formula.status === 'Inactive') return { ok: false, reason: `${code} is inactive` };
+  const { left } = payrollsLeftInYear(transaction);
+  const previous = employee.previousEmployer || {};
+  const supplied = {
+    ...runtime,
+    taxable_income: taxableIncome, taxable_earnings: taxableIncome,
+    basic_earnings_ytd: number(employee.ytd?.taxableEarnings), bonus_paid_ytd: number(employee.ytd?.bonusPaid), de_minimis_paid_ytd: number(employee.ytd?.deMinimisPaid),
+    previous_employer_taxable: number(previous.grossTaxableIncome), previous_employer_tax_withheld: number(previous.taxWithheld),
+    tax_schedule_periods: left, monthly_basic: number(employee.payroll?.monthlyRate ?? employee.monthlyBasic),
+  };
+  const extra = variableValuesFor(formula.expression, { variables: context.formulaVariables || [], library, references: context.references || [], steps, supplied, employee, context, transaction });
+  if (extra.problems.length) return { ok: false, reason: extra.problems[0] };
+  try {
+    const all = { ...extra.values, ...supplied };
+    const projected = round2(evaluateExpression(formula.expression, all, { library }));
+    if (!Number.isFinite(projected) || projected < 0) return { ok: false, reason: 'it did not give a projected income of zero or more' };
+    return { ok: true, projected, periodsLeft: left, formula, inputs: Object.fromEntries(Object.entries(all).filter(([key]) => formula.expression.includes(`{{${key}}}`))) };
+  } catch (cause) { return { ok: false, reason: cause.message }; }
 }

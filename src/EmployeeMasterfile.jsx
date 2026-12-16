@@ -1,7 +1,7 @@
 import { DateInput } from './DateInput.jsx';
 import { readPayrollRounding, roundTo } from './payrollRounding.js';
 import { entryProblems } from './configValidation.js';
-import { PAYROLL_SECTIONS, ROSTER_SECTIONS, basicPayPeriodProblems, loanEndFromTerms, basicPayUsage, masterfileRowsFromHrm, recordUsage, periodsForFrequency, masterfileRowsFromRoster, readEmployeePayrollStore, writeEmployeePayrollStore } from './employeePayrollBridge.js';
+import { PAYROLL_SECTIONS, ROSTER_SECTIONS, accumulatedComputed, basicPayPeriodProblems, loanEndFromTerms, totalOfDeduction, totalOfLoan, basicPayUsage, masterfileRowsFromHrm, recordUsage, periodsForFrequency, masterfileRowsFromRoster, readEmployeePayrollStore, writeEmployeePayrollStore } from './employeePayrollBridge.js';
 import { currentRoster, employeeRoster, YTD_AS_OF } from './employeeRoster.js';
 import { readHrmData } from './hrmData.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -56,13 +56,16 @@ import { activeCurrencies } from './currencyReference.js';
 import { MASTERFILE_FIELD_DEFINITIONS } from './masterfileFieldDefinitions.js';
 import { RoleSwitch, useRole } from './RoleContext';
 import { AUDITED_SECTIONS, logEmployeeChange, readEmployeeChanges, recordChanges } from './employeeChangeLog.js';
-import { appendAuditEvent } from './companyRepository';
+import { appendAuditEvent, readActiveCompanyId } from './companyRepository';
+import { readComputationLibrary } from './computationGovernance.js';
+import { allowanceRates, basicPayRates, loanInterest, localToday } from './formulaReplacements.js';
+import { amountByCode } from './formulaVariables.js';
 import { chargeCodeNames, chargeCodeTypes } from './chargeCodeService';
 import { effectiveReferenceRow, makeXlsxSheets, referenceRows, referenceValues } from './ReferenceTables';
 import { CONFIG_PAYMENT_MODES, DeMinimisLinkIcon, deMinimisLinks, frequencyOptions, migrateSchedule, readServiceConfiguration } from './serviceModules';
 import { MASTERFILE_STORAGE_KEY, coversEmployee, employeeDirectory, refreshEmployeeDirectory } from './applicabilityScope';
 import { deMinimisSplit, effectiveVersion } from './statutoryService';
-import { deMinimisRules, seedVersion } from './statutorySchedules.js';
+import { deMinimisRules, DM_UNIT_PERCENT, semesterOf, seedVersion } from './statutorySchedules.js';
 import { readRegisterRows } from './OperationalWorkspaces';
 import { MWE_LOCALITY_ROWS, MWE_PLACE_FIELDS, mweChoices, mweLocalityChoices, mwePlaceName, mweRateOn, mweRegionHasClassification, withMwePlace } from './mweRates.js';
 import { BrandRail, Topbar } from './AppChrome';
@@ -78,14 +81,18 @@ const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'Ju
 
 // Entry fields left optional, as agreed; everything else is starred.
 const OPTIONAL_FIELDS = new Set(['interest', 'interestRate', 'end', 'endDate', 'periodEnd', 'holdDate', 'remarks', 'description', 'reference', 'accumulatedManual', 'accumulatedComputed', 'accumulated']);
-const SECTION_OPTIONAL = { loans: ['payItem', 'loanSource'], basicPay: [] };
+// Principal, Number of Deductions, Terms and Date Granted may be left blank (11 Dec 2026).
+// 11 Dec 2026: a loan's Principal and a deduction's Total Deductions are optional (the amount and Start/End Date carry the schedule).
+const SECTION_OPTIONAL = { loans: ['payItem', 'loanSource', 'terms', 'dateGranted', 'principal'], deductions: ['principal', 'count', 'total', 'dateGranted'], basicPay: [] };
+const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 // Slide 5: Period Start and Period End are both required for Basic Pay.
 const SECTION_REQUIRED = {};
 // Start Year is picked from the years around today rather than typed.
 const START_YEARS = Array.from({ length: 16 }, (_, index) => String(new Date().getFullYear() - 5 + index));
 // A Fixed Earning whose Earning Configuration is set to Auto-compute may be left without an amount: payroll works it out.
 const computesInPayroll = name => configured('earnings').some(item => item.name === name && item.autoCompute === 'Yes' && Boolean(item.computationBasis));
-const isRequired = (section, [key, , type], draft = {}) => !(section.key === 'earnings' && key === 'amount' && computesInPayroll(draft.name)) && type !== 'computed' && type !== 'status' && type !== 'heading' && key !== 'dateCreated' && (!OPTIONAL_FIELDS.has(key) || (SECTION_REQUIRED[section.key] || []).includes(key)) && !(SECTION_OPTIONAL[section.key] || []).includes(key);
+// The place on Basic Pay is shown for every employee (a % of Minimum Wage De Minimis threshold needs it) but required only of a Minimum Wage Earner.
+const isRequired = (section, [key, , type], draft = {}) => !(section.key === 'basicPay' && MWE_PLACE_FIELDS.includes(key) && draft.mwe !== 'Yes') && !(section.key === 'earnings' && key === 'amount' && computesInPayroll(draft.name)) && type !== 'computed' && type !== 'status' && type !== 'heading' && key !== 'dateCreated' && (!OPTIONAL_FIELDS.has(key) || (SECTION_REQUIRED[section.key] || []).includes(key)) && !(SECTION_OPTIONAL[section.key] || []).includes(key);
 
 /** Active records of a company configuration register, for the entry forms that pick from it. */
 function configured(moduleKey) {
@@ -100,7 +107,6 @@ const configuredNames = (moduleKey, fallback = []) => {
 const mweRateRows = () => readRegisterRows('mweRates');
 /** The MWE Locality reference table (Reference Tables › Generic) the Region, Locality, Locality Name and Classification dropdowns read. */
 const mweLocalityRows = () => { const rows = referenceRows('mwe-localities'); return rows.length ? rows : MWE_LOCALITY_ROWS; };
-const isMwe = draft => draft.mwe === 'Yes';
 
 const sectionDefinitions = [
   {
@@ -115,12 +121,13 @@ const sectionDefinitions = [
       ['workDays', 'Work Days', 'computed'], ['workDaysType', 'Work Days Type', 'computed'], ['workHours', 'Work Hours per Day', 'computed'],
       ['annualRate', 'Annual Rate', 'computed'], ['monthlyRate', 'Monthly Rate', 'computed'], ['dailyRate', 'Daily Rate', 'computed'], ['hourlyRate', 'Hourly Rate', 'computed'], ['minuteRate', 'Per Minute Rate', 'computed'],
       ['mwe', 'MWE', 'boolean'],
-      // Annex A (D2. MWE 2026 Updated Table): a Minimum Wage Earner is placed by Region, Locality, Locality Name and Classification, each list narrowed by the choices above it.
+      // Annex A (D2. MWE 2026 Updated Table): an employee is placed by Region, Locality, Locality Name and Classification, each list narrowed by the choices above it.
+      // Shown for every employee since 10 Dec 2026 (the De Minimis meal allowance threshold is a % of the place's minimum wage); required only when MWE is Yes.
       // Classification is asked only where the region's rates depend on it.
-      ['mweRegion', 'Region', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweRegion', draft), isMwe], ['mweLocality', 'Locality', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweLocality', draft), isMwe],
-      ['mweLocalityName', 'Locality Name', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweLocalityName', draft), isMwe],
-      ['mweClassification', 'Classification', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweClassification', draft), draft => isMwe(draft) && mweRegionHasClassification(mweLocalityRows(), draft.mweRegion)],
-      ['mweSector', 'Sector', 'select', draft => mweChoices(mweRateRows(), 'mweSector', draft), isMwe],
+      ['mweRegion', 'Region', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweRegion', draft)], ['mweLocality', 'Locality', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweLocality', draft)],
+      ['mweLocalityName', 'Locality Name', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweLocalityName', draft)],
+      ['mweClassification', 'Classification', 'select', draft => mweLocalityChoices(mweLocalityRows(), 'mweClassification', draft), draft => mweRegionHasClassification(mweLocalityRows(), draft.mweRegion)],
+      ['mweSector', 'Sector', 'select', draft => mweChoices(mweRateRows(), 'mweSector', draft)],
       ['startMonth', 'Start Month', 'select', MONTH_NAMES], ['startYear', 'Start Year', 'select', START_YEARS], ['periodStart', 'Period Start', 'select', PERIODS], ['periodEnd', 'Period End', 'select', PERIODS],
     ],
     rows: [
@@ -164,12 +171,14 @@ const sectionDefinitions = [
   },
   {
     key: 'bonuses', title: 'Fixed Bonuses', upload: true,
-    columns: [['dateCreated', 'Date Created'], ['code', 'Bonus Code'], ['name', 'Bonus Name'], ['paymentMode', 'Frequency'], ['amount', 'Amount'], ['type', 'Bonus Type'], ['taxability', 'Taxability'], ['cappedEarning', 'Capped Earning?'], ['cappedAmount', 'Capped Amount'], ['nonTaxableAmount', 'Non-Taxable'], ['taxableAmount', 'Taxable'], ['remainingCeiling', 'Remaining Threshold']],
+    columns: [['dateCreated', 'Date Created'], ['code', 'Bonus Code'], ['name', 'Bonus Name'], ['paymentMode', 'Payment Mode'], ['frequency', 'Frequency'], ['currency', 'Currency'], ['amount', 'Amount'], ['type', 'Bonus Type'], ['taxability', 'Taxability'], ['classification', 'Non-taxable Classification'], ['adjustmentAfterThreshold', 'Adjustment after Threshold'], ['cappedEarning', 'Capped Bonus?'], ['cappedAmount', 'Capped Amount'], ['nonTaxableAmount', 'Non-Taxable'], ['taxableAmount', 'Taxable'], ['remainingCeiling', 'Remaining Threshold']],
     // No Taxability: the remaining non-taxable ceiling is used first and only the excess is taxable.
     // Follows the approved Add Bonus screen: Name (Bonus Code - Bonus Name, searchable), Type, Taxability and Amount. Picking the bonus fills the
     // rest from Bonus Configuration; the release month, schedule and thresholds an entry also carries are kept with it and are not asked again.
-    // The same fields as Fixed Earnings; picking the bonus fills Bonus Type, Taxability, Capped Earning?, Frequency, the dates and the Hold Date from Bonus Configuration.
-    fields: [['dateCreated', 'Date Created', 'date'], ['name', 'Bonus Name', 'bonuspick'], ['paymentMode', 'Frequency', 'select', CONFIG_PAYMENT_MODES], ['amount', 'Amount', 'number'], ['type', 'Bonus Type', 'computed'], ['taxability', 'Taxability', 'computed'], ['cappedEarning', 'Capped Earning?', 'computed'], ['cappedAmount', 'Capped Amount', 'number', null, draft => draft.cappedEarning === 'Yes'], ['effectiveDate', 'Effectivity Date', 'date'], ['start', 'Start', 'monthyear'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['end', 'End', 'monthyear'], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['holdStatus', 'Effective Status', 'status', () => 'On hold: this bonus will not be released until the Hold Date is removed. Once removed, it is paid again from that payroll on (the current one if it is still open); the held periods are not paid retroactively.', draft => Boolean(draft.holdDate)], ['remarks', 'Remarks', 'textarea']],
+    // The same fields as Fixed Earnings; picking the bonus fills Bonus Type, Payment Mode, Frequency, Taxability, Non-taxable Classification,
+    // Adjustment after Threshold, Capped Bonus?, the dates and the Hold Date from Bonus Configuration. Multi-currency Details show when the
+    // employee has more than one currency (Employee Record › Multi-Currency), as on Fixed Earnings.
+    fields: [['dateCreated', 'Date Created', 'date'], ['name', 'Bonus Name', 'bonuspick'], ['type', 'Bonus Type', 'computed'], ['paymentMode', 'Payment Mode', 'select', CONFIG_PAYMENT_MODES], ['frequency', 'Frequency', 'frequencychecks', draft => frequencyOptions(draft.paymentMode)], ['currency', 'Currency', 'computed', null, draft => !((draft.currencies || []).length > 1)], ['multiCurrencyHeading', 'Multi-currency Details', 'heading', null, draft => (draft.currencies || []).length > 1], ['splitBy', 'Split by', 'select', ['Percentage', 'Amount'], draft => (draft.currencies || []).length > 1], ['amount', 'Bonus Amount', 'number', null, draft => !((draft.currencies || []).length > 1 && draft.splitBy === 'Amount')], ['currencySplit', 'Split per Currency', 'currencysplit', null, draft => (draft.currencies || []).length > 1], ['taxability', 'Taxability', 'computed'], ['classification', 'Non-taxable Classification', 'computed', null, draft => draft.taxability === 'Non-taxable'], ['adjustmentAfterThreshold', 'Adjustment after Threshold', 'computed', null, draft => draft.taxability === 'Non-taxable'], ['cappedEarning', 'Capped Bonus?', 'computed'], ['cappedAmount', 'Capped Amount', 'number', null, draft => draft.cappedEarning === 'Yes'], ['effectiveDate', 'Effectivity Date', 'date'], ['start', 'Start', 'monthyear'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['end', 'End', 'monthyear'], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['holdStatus', 'Effective Status', 'status', () => 'On hold: this bonus will not be released until the Hold Date is removed. Once removed, it is paid again from that payroll on (the current one if it is still open); the held periods are not paid retroactively.', draft => Boolean(draft.holdDate)], ['remarks', 'Remarks', 'textarea']],
     rows: [{ name: '13th Month Pay', type: '13th Month Pay', amount: '50000' }, { name: 'Performance Bonus', type: 'Performance Bonus', amount: '10000' }],
   },
   {
@@ -180,15 +189,34 @@ const sectionDefinitions = [
   },
   {
     key: 'deductions', title: 'Fixed Deductions', upload: false,
-    columns: [['name', 'Deduction Name'], ['amount', 'Amount of Deduction'], ['startDate', 'Start Date'], ['endDate', 'End Date'], ['count', 'Number of Deductions'], ['total', 'Total Deduction'], ['balance', 'Balance'], ['scheduledDeduction', 'Scheduled This Payroll'], ['deductionStatus', 'Status']],
-    fields: [['name', 'Deduction Name', 'select', () => configuredNames('deductions', referenceValues('deduction-types'))], ['code', 'Deduction Code', 'computed'], ['paymentMode', 'Payment Mode', 'select', CONFIG_PAYMENT_MODES], ['frequency', 'Payment Frequency', 'select', draft => frequencyOptions(draft.paymentMode)], ['amount', 'Amount of Deduction', 'number'], ['effectiveDate', 'Effectivity Date', 'date'], ['startDate', 'Start Date', 'date'], ['endDate', 'End Date', 'date'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['count', 'Number of Deductions', 'number'], ['total', 'Total Deduction Amount', 'number'], ['accumulated', 'Accumulated Amount', 'computed'], ['balance', 'Total Balance', 'computed'], ['holdDate', 'Hold Date', 'date'], ['remarks', 'Remarks', 'textarea']],
-    rows: [{ name: 'Cooperative Dues', amount: '500', startDate: '01/01/2026', endDate: '12/31/2026', count: '24', total: '12000', accumulated: '3000', balance: '9000' }],
+    columns: [['dateCreated', 'Date Created'], ['code', 'Deduction Code'], ['name', 'Deduction Name'], ['type', 'Deduction Type'], ['paymentMode', 'Payment Mode'], ['frequency', 'Frequency'], ['currency', 'Currency'], ['amount', 'Amount of Deduction'], ['principal', 'Principal Amount'], ['total', 'Total Deductions'], ['count', 'Number of Deductions'], ['balance', 'Total Balance'], ['startDate', 'Start'], ['endDate', 'End Date'], ['scheduledDeduction', 'Scheduled This Payroll'], ['deductionStatus', 'Status']],
+    // 11 Dec 2026: Date Created on top; Deduction Name is Deduction Code - Deduction Name, searchable, from Deduction Configuration, and fills
+    // Deduction Type; the amounts come before the dates. With a Principal Amount, Total Deductions and the Number of Deductions fill in
+    // (both can still be changed); Accumulated Payment (Computed) is what payroll has collected. Start is a month, as on Fixed Earnings.
+    fields: [['dateCreated', 'Date Created', 'date'], ['name', 'Deduction Name', 'deductionpick'], ['type', 'Deduction Type', 'computed'],
+      ['paymentMode', 'Payment Mode', 'select', CONFIG_PAYMENT_MODES], ['frequency', 'Frequency', 'frequencychecks', draft => frequencyOptions(draft.paymentMode)], ['currency', 'Currency', 'computed', null, draft => !((draft.currencies || []).length > 1)], ['multiCurrencyHeading', 'Multi-currency Details', 'heading', null, draft => (draft.currencies || []).length > 1], ['splitBy', 'Split by', 'select', ['Percentage', 'Amount'], draft => (draft.currencies || []).length > 1],
+      ['amount', 'Amount of Deduction', 'number', null, draft => !((draft.currencies || []).length > 1 && draft.splitBy === 'Amount')], ['currencySplit', 'Split per Currency', 'currencysplit', null, draft => (draft.currencies || []).length > 1],
+      ['principal', 'Principal Amount', 'number'], ['interestRate', 'Interest Rate (% per annum)', 'number'], ['total', 'Total Deductions', 'number'], ['count', 'Number of Deductions', 'number'],
+      ['accumulatedManual', 'Accumulated Payment (Manual)', 'number'], ['accumulated', 'Accumulated Payment (Computed)', 'computed'], ['balance', 'Total Balance', 'computed'],
+      ['effectiveDate', 'Effectivity Date', 'date'], ['startDate', 'Start', 'monthyear'], ['endDate', 'End Date', 'date'], ['dateGranted', 'Date Granted', 'date'],
+      ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['remarks', 'Remarks', 'textarea']],
+    rows: [{ dateCreated: '01/01/2026', name: 'Cooperative Dues', amount: '500', startDate: '01/01/2026', endDate: '12/31/2026', count: '24', total: '12000', accumulated: '3000', balance: '9000' }],
   },
   {
     key: 'loans', title: 'Loans', upload: true,
-    columns: [['code', 'Loan Code'], ['payItem', 'Pay Item'], ['frequency', 'Payment Frequency'], ['amount', 'Amortization Amount'], ['startDate', 'Start Date'], ['endDate', 'End Date'], ['balance', 'Balance'], ['scheduledDeduction', 'Scheduled This Payroll'], ['loanStatus', 'Loan Status']],
-    fields: [['loanSource', 'Loan Source', 'select', ['Company Loan', 'Government Loan']], ['payItem', 'Loan Reference', 'select', draft => (draft.loanSource === 'Government Loan' ? configuredNames('governmentLoans', ['SSS Salary Loan', 'HDMF Multi-Purpose Loan']) : configuredNames('loans', referenceValues('loan-types')))], ['code', 'Loan Code', 'computed'], ['paymentMode', 'Payment Mode', 'select', CONFIG_PAYMENT_MODES], ['frequency', 'Payment Frequency', 'select', draft => frequencyOptions(draft.paymentMode)], ['amount', 'Amortization Amount', 'number'], ['startDate', 'Start Date', 'date'], ['endDate', 'End Date', 'date'], ['description', 'Description'], ['dateGranted', 'Date Granted', 'date'], ['reference', 'Reference Number'], ['principal', 'Principal', 'number'], ['interestRate', 'Interest Rate (% per annum)', 'number'], ['interest', 'Interest Amount', 'computed'], ['totalLoan', 'Total Loan', 'computed'], ['accumulatedManual', 'Accumulated Payment (Manual)', 'number'], ['accumulatedComputed', 'Accumulated Payment (Computed)', 'computed'], ['balance', 'Balance', 'computed'], ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['remarks', 'Remarks', 'textarea']],
-    rows: [{ payItem: 'SSS Salary Loan', frequency: 'Monthly', amount: '2500', startDate: '01/01/2026', endDate: '12/31/2026', principal: '30000', interest: '1500', accumulatedComputed: '17500', accumulatedManual: '0' }, { payItem: 'Company Salary Loan', frequency: 'Monthly', amount: '1000', startDate: '01/01/2026', endDate: '06/30/2026', principal: '9500', interest: '500', accumulatedComputed: '9400', accumulatedManual: '0' }],
+    columns: [['dateCreated', 'Date Created'], ['code', 'Loan Code'], ['payItem', 'Loan Name'], ['reference', 'Reference Number'], ['paymentMode', 'Payment Mode'], ['frequency', 'Frequency'], ['currency', 'Currency'], ['amount', 'Amortization Amount'], ['totalLoan', 'Total Loan'], ['balance', 'Total Balance'], ['startDate', 'Start'], ['endDate', 'End Date'], ['scheduledDeduction', 'Scheduled This Payroll'], ['loanStatus', 'Loan Status']],
+    // 11 Dec 2026: Date Created on top; Loan Name (was Loan Reference) is Loan Code - Loan Name, searchable, from Company Loan or
+    // Government Loan Configuration; Reference Number follows it; the amounts come before the dates; no Description; Effectivity
+    // Date added and Start is a month, as on Fixed Earnings. Interest = Principal x rate x Terms / 12 (Terms in months).
+    fields: [['dateCreated', 'Date Created', 'date'], ['loanSource', 'Loan Source', 'select', ['Company Loan', 'Government Loan']], ['payItem', 'Loan Name', 'loanpick', draft => (draft.loanSource === 'Government Loan' ? configuredNames('governmentLoans', ['SSS Salary Loan', 'HDMF Multi-Purpose Loan']) : configuredNames('loans', referenceValues('loan-types')))], ['reference', 'Reference Number'],
+      ['paymentMode', 'Payment Mode', 'select', CONFIG_PAYMENT_MODES], ['frequency', 'Frequency', 'frequencychecks', draft => frequencyOptions(draft.paymentMode)], ['currency', 'Currency', 'computed', null, draft => !((draft.currencies || []).length > 1)], ['multiCurrencyHeading', 'Multi-currency Details', 'heading', null, draft => (draft.currencies || []).length > 1], ['splitBy', 'Split by', 'select', ['Percentage', 'Amount'], draft => (draft.currencies || []).length > 1],
+      ['amount', 'Amortization Amount', 'number', null, draft => !((draft.currencies || []).length > 1 && draft.splitBy === 'Amount')], ['currencySplit', 'Split per Currency', 'currencysplit', null, draft => (draft.currencies || []).length > 1],
+      ['principal', 'Principal Amount', 'number'], ['interestRate', 'Interest Rate (% per annum)', 'number'], ['interest', 'Interest Amount', 'computed'], ['terms', 'Terms', 'number'], ['totalLoan', 'Total Loan', 'computed'],
+      ['accumulatedManual', 'Accumulated Payment (Manual)', 'number'], ['accumulatedComputed', 'Accumulated Payment (Computed)', 'computed'], ['balance', 'Total Balance', 'computed'],
+      // 14 Dec 2026 (client): Date Granted beside Effectivity Date, then Start beside End Date.
+      ['effectiveDate', 'Effectivity Date', 'date'], ['dateGranted', 'Date Granted', 'date'], ['startDate', 'Start', 'monthyear'], ['endDate', 'End Date', 'date'],
+      ['periodStart', 'Period Start', 'select', draft => frequencyOptions(draft.paymentMode)], ['periodEnd', 'Period End', 'select', draft => frequencyOptions(draft.paymentMode)], ['holdDate', 'Hold Date', 'date'], ['remarks', 'Remarks', 'textarea']],
+    rows: [{ dateCreated: '01/01/2026', loanSource: 'Government Loan', payItem: 'SSS Salary Loan', terms: '12', frequency: 'Monthly', amount: '2500', startDate: '01/01/2026', endDate: '12/31/2026', principal: '30000', interest: '1500', accumulatedComputed: '17500', accumulatedManual: '0' }, { dateCreated: '01/01/2026', loanSource: 'Company Loan', payItem: 'Company Salary Loan', terms: '6', frequency: 'Monthly', amount: '1000', startDate: '01/01/2026', endDate: '06/30/2026', principal: '9500', interest: '500', accumulatedComputed: '9400', accumulatedManual: '0' }],
   },
   {
     key: 'costAllocation', title: 'Cost Allocation', upload: true,
@@ -255,7 +283,7 @@ const employees = employeeRoster.map(person => {
 function formatCell(key, value) {
   if (['scheduledDeduction', 'nonTaxableAmount', 'taxableAmount', 'remainingCeiling'].includes(key)) return value === '' || value === undefined || value === null ? '—' : `₱ ${Number(value).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
   if (key === 'minuteRate') { const places = readPayrollRounding().basicPay; return `₱ ${Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: places, maximumFractionDigits: places })}`; }
-  if (['amount', 'total', 'balance', 'principal', 'grossPay', 'taxableIncome', 'taxWithheld', 'netPay', 'employee', 'employer', 'basicPay', 'taxableBonus', 'nonTaxableBonus', 'deMinimis', 'allowableDeductions', 'annualRate', 'monthlyRate', 'dailyRate', 'hourlyRate', 'minuteRate'].includes(key)) return `₱ ${Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
+  if (['amount', 'total', 'totalLoan', 'balance', 'principal', 'grossPay', 'taxableIncome', 'taxWithheld', 'netPay', 'employee', 'employer', 'basicPay', 'taxableBonus', 'nonTaxableBonus', 'deMinimis', 'allowableDeductions', 'annualRate', 'monthlyRate', 'dailyRate', 'hourlyRate', 'minuteRate'].includes(key)) return `₱ ${Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}`;
   if (key === 'percentage') return `${value}%`;
   if (['start', 'end'].includes(key) && /^\d{4}-\d{2}/.test(String(value || ''))) return `${MONTH_NAMES[Number(String(value).slice(5, 7)) - 1]} ${String(value).slice(0, 4)}`;
   if (key === 'cappedAmount') return Number(value) > 0 ? `₱ ${Number(value).toLocaleString(undefined, { minimumFractionDigits: 2 })}` : '—';
@@ -278,11 +306,13 @@ function EmployeeSidebar({ onBack, module, setModule, closeDetail }) {
  * The earning to assign, picked from the company's Active Earning Configuration and shown as "Earning Code - Earning Name".
  * The list narrows as the user types a code or a name.
  */
-function EarningPicker({ value, onChange, required, moduleKey = 'earnings', noun = 'earning' }) {
+function EarningPicker({ value, onChange, required, moduleKey = 'earnings', noun = 'earning', allowed = null }) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
-  const items = configured(moduleKey).filter(item => item.name);
-  const labelOf = item => `${item.code} - ${item.name}`;
+  // `allowed` narrows the list (a loan to the loans that cover the employee); a name with no setup is listed on its own.
+  const setups = configured(moduleKey).filter(item => item.name);
+  const items = allowed ? allowed.map(name => setups.find(item => item.name === name) || { code: '', name }) : setups;
+  const labelOf = item => (item.code ? `${item.code} - ${item.name}` : item.name);
   const current = items.find(item => item.name === value);
   const matches = items.filter(item => labelOf(item).toLowerCase().includes(query.trim().toLowerCase())).slice(0, 50);
   return <div className="search-select">
@@ -290,7 +320,7 @@ function EarningPicker({ value, onChange, required, moduleKey = 'earnings', noun
       value={open ? query : (current ? labelOf(current) : value || '')} placeholder={items.length ? `Search ${noun} code or name` : `No active ${noun}s`}
       onChange={event => { setQuery(event.target.value); setOpen(true); }} onFocus={() => { setQuery(''); setOpen(true); }} onBlur={() => setOpen(false)} />
     {open && <ul className="name-search-list" role="listbox">
-      {matches.map(item => <li key={item.code} role="option" aria-selected={item.name === value} onMouseDown={event => { event.preventDefault(); onChange(item.name); setOpen(false); }}>{labelOf(item)}</li>)}
+      {matches.map(item => <li key={item.code || item.name} role="option" aria-selected={item.name === value} onMouseDown={event => { event.preventDefault(); onChange(item.name); setOpen(false); }}>{labelOf(item)}</li>)}
       {!matches.length && <li className="empty">{query.trim() ? `No ${noun} matches “${query.trim()}”.` : `No active ${noun}s.`}</li>}
     </ul>}
   </div>;
@@ -306,11 +336,14 @@ function earningDefaults(name) {
   return Object.fromEntries(Object.entries(fill).filter(([, entry]) => entry !== undefined && entry !== ''));
 }
 
+/** A non-taxable bonus falls under the 13th Month Pay and Other Benefits exclusion (the Bonus Threshold); a taxable one has no classification. */
+const bonusClassification = item => (item?.taxability === 'Non-taxable' ? '13th Month Pay and Other Benefits' : '');
+
 /** What Bonus Configuration already knows about a bonus, for the entry that picks it. */
 function bonusDefaults(name) {
   const item = configured('bonuses').find(entry => entry.name === name);
   if (!item) return {};
-  const fill = { type: item.type, taxability: item.taxability, annualThreshold: item.threshold, cappedEarning: item.cappedEarning, paymentMode: item.paymentMode, effectiveDate: item.effectivityDate, start: item.startDate, periodStart: item.periodStart, periodEnd: item.periodEnd, holdDate: item.holdDate };
+  const fill = { type: item.type, taxability: item.taxability, classification: bonusClassification(item), adjustmentAfterThreshold: item.taxability === 'Non-taxable' ? item.adjustmentAfterThreshold : '', annualThreshold: item.threshold, cappedEarning: item.cappedEarning, paymentMode: item.paymentMode, frequency: item.frequency, effectiveDate: item.effectivityDate, start: item.startDate, periodStart: item.periodStart, periodEnd: item.periodEnd, holdDate: item.holdDate };
   if (Number(item.amount) > 0) fill.amount = item.amount;
   return Object.fromEntries(Object.entries(fill).filter(([, entry]) => entry !== undefined && entry !== ''));
 }
@@ -335,9 +368,12 @@ function InputField({ field, value, onChange, draft = {}, required = true }) {
   if (type === 'heading') return null;
   if (type === 'earningpick') return <EarningPicker value={value} onChange={onChange} required={required} />;
   if (type === 'bonuspick') return <EarningPicker value={value} onChange={onChange} required={required} moduleKey="bonuses" noun="bonus" />;
+  // Fixed Deductions and Loans pick Code - Name from their configuration, searchable (11 Dec 2026).
+  if (type === 'deductionpick') return <EarningPicker value={value} onChange={onChange} required={required} moduleKey="deductions" noun="deduction" />;
   // Options may be a function so a field can be sourced from another module's
   // register (cost allocation reads the company charge codes, for example).
   const sourced = (typeof options === 'function' ? options(draft) : options) || [];
+  if (type === 'loanpick') return <EarningPicker value={value} onChange={onChange} required={required} moduleKey={draft.loanSource === 'Government Loan' ? 'governmentLoans' : 'loans'} noun="loan" allowed={sourced} />;
   // Keep a stored value selectable even if the reference row was retired or the
   // record came from an upload, so editing a row never silently clears it.
   const choices = value && !sourced.includes(value) ? [...sourced, value] : sourced;
@@ -385,6 +421,12 @@ function InputField({ field, value, onChange, draft = {}, required = true }) {
     const limit = text => { const [whole, decimals] = String(text).split('.'); return decimals === undefined ? text : places === 0 ? whole : `${whole}.${decimals.slice(0, places)}`; };
     return <input type="number" min="0" step={places ? (1 / 10 ** places).toFixed(places) : '1'} value={value ?? ''} onChange={e => onChange(limit(e.target.value))} placeholder={(0).toFixed(places)} required={required} />;
   }
+  // Accumulated Payment (Manual) takes as many decimals as Rounding Off sets for Loans or Deductions (11 Dec 2026).
+  if (key === 'accumulatedManual') {
+    const places = readPayrollRounding()['loanSource' in draft || 'payItem' in draft ? 'loans' : 'deductions'];
+    const limit = text => { const [whole, decimals] = String(text).split('.'); return decimals === undefined ? text : places === 0 ? whole : `${whole}.${decimals.slice(0, places)}`; };
+    return <input type="number" min="0" step={places ? (1 / 10 ** places).toFixed(places) : '1'} value={value ?? ''} onChange={e => onChange(limit(e.target.value))} placeholder={(0).toFixed(places)} required={required} />;
+  }
   return <input type={type} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} value={value ?? ''} onChange={e => onChange(e.target.value)} placeholder={type === 'number' ? '0.00' : `Input ${label.toLowerCase()}`} required={required} />;
 }
 
@@ -398,87 +440,149 @@ function toIsoDate(value) {
   return '';
 }
 
-function normalizePayrollRecord(section, input) {
-  let draft = ['earnings', 'deductions', 'loans'].includes(section.key) ? migrateSchedule(input) : input;
+/** Whole months from the Start month to the End Date's month, both counted; 0 when either is blank. */
+function monthsFromStartToEnd(draft) {
+  const from = toIsoDate(draft.startDate); const to = toIsoDate(draft.endDate);
+  if (!from || !to) return 0;
+  const [fy, fm] = from.split('-').map(Number); const [ty, tm] = to.split('-').map(Number);
+  return Math.max(0, (ty - fy) * 12 + (tm - fm) + 1);
+}
+
+function normalizePayrollRecord(section, input, personId = '', current = true) {
+  let draft = ['earnings', 'bonuses', 'deductions', 'loans'].includes(section.key) ? migrateSchedule(input) : input;
   // The code comes from the register the entry names, so it cannot drift from it.
   const source = section.key === 'earnings' ? configured('earnings').find(item => item.name === draft.name)
     : section.key === 'bonuses' ? configured('bonuses').find(item => item.name === draft.name)
       : section.key === 'deductions' ? configured('deductions').find(item => item.name === draft.name)
-        : section.key === 'loans' ? referenceRows('loan-types').find(row => row.name === draft.payItem) : null;
+        : section.key === 'loans' ? (configured(draft.loanSource === 'Government Loan' ? 'governmentLoans' : 'loans').find(item => item.name === draft.payItem) || referenceRows('loan-types').find(row => row.name === draft.payItem)) : null;
   if (source?.code) draft = { ...draft, code: source.code };
+  // Deduction Type follows the deduction's Deduction Configuration (11 Dec 2026).
+  if (section.key === 'deductions' && source?.type) draft = { ...draft, type: source.type };
   // A capped earning shows the cap its Earning Configuration sets.
   // The Capped Amount is the employee's own; it is only kept while the earning is capped.
   // Capped Earning? follows the earning's Earning Configuration and is not edited here.
   if (section.key === 'earnings' || section.key === 'bonuses') draft = { ...draft, cappedEarning: source?.cappedEarning || draft.cappedEarning || 'No' };
   if ((section.key === 'earnings' || section.key === 'bonuses') && draft.cappedEarning !== 'Yes') draft = { ...draft, cappedAmount: '' };
+  // Non-taxable Classification and Adjustment after Threshold follow the bonus's Bonus Configuration and are not edited here.
+  if (section.key === 'bonuses' && source) { const taxability = draft.taxability || source.taxability; draft = { ...draft, classification: bonusClassification({ taxability }), adjustmentAfterThreshold: taxability === 'Non-taxable' ? (source.adjustmentAfterThreshold || '') : '' }; }
   if (section.key === 'previousEmployer' || section.key === 'previousPayroll') {
     const gross = Math.round((Number(draft.basicPay || 0) + Number(draft.taxableBonus || 0) + Number(draft.otherTaxable || 0)) * 100) / 100;
     draft = { ...draft, grossTaxable: gross.toFixed(2) };
   }
   if (section.key === 'basicPay') draft = withMwePlace(draft, mweRateRows());
-  if (section.key === 'basicPay' || section.key === 'allowances') {
-    const amount = Number(draft.amount || 0);
-    const workDays = Math.max(1, Number(draft.workDays || 261));
-    const workHours = Math.max(1, Number(draft.workHours || 8));
-    let annualRate = 0; let monthlyRate = 0; let dailyRate = 0; let hourlyRate = 0;
-    const basis = section.key === 'basicPay' ? draft.payType : draft.unitBasis;
-    if (basis === 'Daily') { dailyRate = amount; annualRate = dailyRate * workDays; monthlyRate = annualRate / 12; hourlyRate = dailyRate / workHours; }
-    else if (basis === 'Hourly') { hourlyRate = amount; dailyRate = hourlyRate * workHours; annualRate = dailyRate * workDays; monthlyRate = annualRate / 12; }
-    else if (basis === 'Per Minute') { hourlyRate = amount * 60; dailyRate = hourlyRate * workHours; annualRate = dailyRate * workDays; monthlyRate = annualRate / 12; }
-    else { monthlyRate = amount; annualRate = monthlyRate * 12; dailyRate = annualRate / workDays; hourlyRate = dailyRate / workHours; }
+  // Basic Pay rates (17 Dec 2026): a company formula that replaces a built-in rate (Computational Basis › Formulas,
+  // in force from its Company assignment Effectivity Date for the employee's Employee Group) is used, as of the Basic
+  // Pay Effective Date. For example Annual rate = Monthly × 13 also raises the daily, hourly and minute rates.
+  if (section.key === 'basicPay') {
     const places = readPayrollRounding().basicPay;
-    return { ...draft, annualRate: roundTo(annualRate, places).toFixed(places), monthlyRate: roundTo(monthlyRate, places).toFixed(places), dailyRate: roundTo(dailyRate, places).toFixed(places), hourlyRate: roundTo(hourlyRate, places).toFixed(places), minuteRate: roundTo(hourlyRate / 60, places).toFixed(places) };
+    const person = employeeDirectory.find(item => item.code === personId) || null;
+    let library = [];
+    try { library = readComputationLibrary(readActiveCompanyId()); } catch { library = []; }
+    const rates = basicPayRates({ amount: draft.amount, payType: draft.payType, workDays: draft.workDays, workHours: draft.workHours },
+      // The current entry is shown as of today (or its own later Effectivity Date), so a formula active today shows in
+      // today's rates; an older entry keeps the rates of its own Effectivity Date.
+      { library, asOf: current ? [toIsoDate(draft.effectiveDate), localToday()].sort().pop() : (toIsoDate(draft.effectiveDate) || localToday()), employee: person });
+    const fixed = value => roundTo(value, places).toFixed(places);
+    const ratesFormula = rates.replaced.map(item => `${amountByCode(item.code)?.name || item.code}: ${item.formulaCode} ${item.name}`).join('; ');
+    return { ...draft, annualRate: fixed(rates.annualRate), monthlyRate: fixed(rates.monthlyRate), dailyRate: fixed(rates.dailyRate), hourlyRate: fixed(rates.hourlyRate), minuteRate: fixed(rates.minuteRate), ratesFormula, ratesProblem: rates.problems.join(' ') };
+  }
+  // Variable Allowances rates (17 Dec 2026): the Basic Pay rules on the allowance's own amount and Unit Basis; a company
+  // formula that replaces ALW-001 to ALW-005 (Computational Basis › Formulas, in force from its Effectivity Date for the
+  // employee's Employee Group) is used, as of today or the allowance's later Effectivity Date.
+  if (section.key === 'allowances') {
+    const places = readPayrollRounding().basicPay;
+    const person = employeeDirectory.find(item => item.code === personId) || null;
+    let library = [];
+    try { library = readComputationLibrary(readActiveCompanyId()); } catch { library = []; }
+    const rates = allowanceRates({ amount: draft.amount, unitBasis: draft.unitBasis, workDays: draft.workDays, workHours: draft.workHours },
+      { library, asOf: [toIsoDate(draft.effectiveDate), localToday()].sort().pop(), employee: person });
+    const fixed = value => roundTo(value, places).toFixed(places);
+    const ratesFormula = rates.replaced.map(item => `${amountByCode(item.code)?.name || item.code}: ${item.formulaCode} ${item.name}`).join('; ');
+    return { ...draft, annualRate: fixed(rates.annualRate), monthlyRate: fixed(rates.monthlyRate), dailyRate: fixed(rates.dailyRate), hourlyRate: fixed(rates.hourlyRate), minuteRate: fixed(rates.minuteRate), ratesFormula, ratesProblem: rates.problems.join(' ') };
   }
   if (section.key === 'loans') {
     // A loan taken from a company loan configuration carries that loan's interest: principal × annual rate × term ÷ 12.
     const loanConfig = configured('loans').find(item => item.name === draft.payItem);
     // Slide 22: the rate is typed or taken from the loan setup. The setup's term is used when there is one, else the months between Start and End Date.
     const typedRate = draft.interestRate !== undefined && String(draft.interestRate).trim() !== '' ? Number(draft.interestRate) : null;
-    const monthsBetween = (() => { const from = toIsoDate(draft.startDate); const to = toIsoDate(draft.endDate); if (!from || !to) return 0; const [fy, fm] = from.split('-').map(Number); const [ty, tm] = to.split('-').map(Number); return Math.max(0, (ty - fy) * 12 + (tm - fm) + 1); })();
-    const rate = typedRate ?? (loanConfig ? Number(loanConfig.interest || 0) : null);
-    const interest = rate !== null ? Math.round(Number(draft.principal || 0) * rate / 100 * (loanConfig ? Number(loanConfig.terms || 0) : monthsBetween) / 12 * 100) / 100 : Number(draft.interest || 0);
+    // 11 Dec 2026: Terms is the employee's own (Company Loan Configuration no longer holds principal, rate or terms).
+    // Interest = Principal x rate x Terms / 12; without Terms, the months from Start to End Date.
+    const monthsBetween = monthsFromStartToEnd(draft);
+    const rate = typedRate ?? (loanConfig && loanConfig.interest !== undefined && loanConfig.interest !== '' ? Number(loanConfig.interest || 0) : null);
+    const terms = Number(draft.terms || 0) || (loanConfig ? Number(loanConfig.terms || 0) : 0);
+    // 17 Dec 2026: a company formula that replaces LON-001 Loan interest, in force on the loan's Start Date, is used.
+    let interestFormula = null;
+    if (rate !== null) {
+      let library = [];
+      try { library = readComputationLibrary(readActiveCompanyId()); } catch { library = []; }
+      interestFormula = loanInterest({ principal: draft.principal, rate, terms: terms || monthsBetween }, { library, asOf: toIsoDate(draft.startDate) || localToday(), employee: employeeDirectory.find(item => item.code === personId) || null });
+    }
+    const interest = rate !== null ? Math.round(interestFormula.interest * 100) / 100 : Number(draft.interest || 0);
+    if (interestFormula?.replaced.length) draft = { ...draft, ratesFormula: interestFormula.replaced.map(item => `Loan interest: ${item.formulaCode} ${item.name}`).join('; ') };
     if (loanConfig && (draft.amount === undefined || String(draft.amount).trim() === '') && loanConfig.amortization) draft = { ...draft, amount: String(loanConfig.amortization) };
-    // The loan runs for the setup's Terms: End Date = Start Date + Terms months − 1 day. It is filled while blank
+    // The loan runs for its Terms: End Date = Start + Terms months − 1 day. It is filled while blank
     // or still the date it filled before, so an End Date typed by hand is kept.
-    const terms = loanConfig ? Number(loanConfig.terms || 0) : 0;
     if (terms > 0 && toIsoDate(draft.startDate) && (!String(draft.endDate || '').trim() || draft.endDate === draft.termsEndDate)) {
       const endDate = loanEndFromTerms(draft.startDate, terms);
       draft = { ...draft, endDate, termsEndDate: endDate };
     }
     draft = { ...draft, interest: String(interest) };
     const loanPlaces = readPayrollRounding().loans;
-    const totalLoan = roundTo(Number(draft.principal || 0) + interest, loanPlaces);
+    // 11 Dec 2026: Total Loan = Principal + Interest; with no Principal, Amortization x the payouts from Start to End Date.
+    // Accumulated Payment (Computed) = Amortization x the payouts already due today (to End Date / Hold Date), so Total Balance
+    // has a value even when Principal and Interest are blank.
+    const totalLoan = roundTo(totalOfLoan(draft), loanPlaces);
+    const computedPaid = accumulatedComputed(draft, totalLoan, todayIso());
+    if (computedPaid !== null) draft = { ...draft, accumulatedComputed: roundTo(computedPaid, loanPlaces).toFixed(loanPlaces) };
     const accumulated = Number(draft.accumulatedManual || 0) + Number(draft.accumulatedComputed || 0);
     const balance = Math.max(0, totalLoan - accumulated);
     // Master requirements §5.6: a scheduled amortization may never collect more
     // than the remaining balance, so the last instalment is the balance itself.
-    const scheduled = draft.holdDate ? 0 : Math.min(Number(draft.amount || 0), balance);
+    const scheduled = draft.holdDate ? 0 : totalLoan > 0 ? Math.min(Number(draft.amount || 0), balance) : Number(draft.amount || 0);
     return {
       ...draft,
-      totalLoan: totalLoan.toFixed(loanPlaces),
-      balance: balance.toFixed(loanPlaces),
+      totalLoan: totalLoan > 0 ? totalLoan.toFixed(loanPlaces) : '',
+      balance: totalLoan > 0 ? balance.toFixed(loanPlaces) : '',
       scheduledDeduction: scheduled.toFixed(loanPlaces),
-      loanStatus: balance <= 0 ? 'Fully paid' : draft.holdDate ? 'On hold' : scheduled < Number(draft.amount || 0) ? 'Final instalment' : 'Active',
+      loanStatus: totalLoan > 0 && balance <= 0 ? 'Paid' : draft.holdDate ? 'On hold' : totalLoan > 0 && scheduled < Number(draft.amount || 0) ? 'Final instalment' : 'Active',
     };
   }
   if (section.key === 'deductions') {
     // §6.2: a deduction terminates when the outstanding balance reaches zero or
     // the end date passes, so total and balance are derived rather than typed.
     const amount = Number(draft.amount || 0);
-    const count = Number(draft.count || 0);
     const dedPlaces = readPayrollRounding().deductions;
-    const total = count > 0 ? amount * count : Number(draft.total || 0);
-    const accumulated = Number(draft.accumulated || 0);
+    // 11 Dec 2026: with a Principal Amount, Total Deductions = Principal + Principal x rate x months / 12 (the months from
+    // Start to End Date, else 12), and the Number of Deductions fills in as Total / Amount, rounded up. Both fill in while
+    // blank (or zero) or still the value they filled before, so a typed value is kept. Without a principal: Amount x Number, else typed.
+    const principal = Number(draft.principal || 0);
+    if (principal > 0) {
+      const interest = Math.round(principal * Number(draft.interestRate || 0) / 100 * (monthsFromStartToEnd(draft) || 12) / 12 * 100) / 100;
+      const autoTotal = roundTo(principal + interest, dedPlaces).toFixed(dedPlaces);
+      if (!Number(draft.total || 0) || draft.total === draft.totalAuto) draft = { ...draft, total: autoTotal, totalAuto: autoTotal };
+      const autoCount = amount > 0 ? String(Math.ceil(Number(draft.total) / amount)) : '';
+      if (autoCount && (!Number(draft.count || 0) || draft.count === draft.countAuto)) draft = { ...draft, count: autoCount, countAuto: autoCount };
+    }
+    // 11 Dec 2026: Total Deductions and Number of Deductions are optional. Without them (and no Principal) the total is
+    // Amount x the payouts from Start to End Date; with no End Date either the deduction is open-ended and has no balance.
+    // Accumulated Payment (Computed) = Amount x the payouts already due today, so it has a value whenever the Amount does.
+    // A total that was filled in (from Number of Deductions or the End Date) is worked out again; only a typed one is kept.
+    if (!(principal > 0) && draft.total && draft.total === draft.totalAuto) draft = { ...draft, total: '' };
+    const total = totalOfDeduction(draft);
+    if (!(principal > 0) && !Number(draft.total || 0) && total > 0) draft = { ...draft, totalAuto: total.toFixed(dedPlaces) };
+    const computedPaid = accumulatedComputed(draft, total, todayIso());
+    if (computedPaid !== null) draft = { ...draft, accumulated: roundTo(computedPaid, dedPlaces).toFixed(dedPlaces) };
+    const accumulated = Number(draft.accumulated || 0) + Number(draft.accumulatedManual || 0);
     const balance = Math.max(0, total - accumulated);
     const endIso = toIsoDate(draft.endDate);
     const ended = Boolean(endIso) && endIso < new Date().toISOString().slice(0, 10);
     const scheduled = draft.holdDate || ended ? 0 : Math.min(amount, total > 0 ? balance : amount);
     return {
       ...draft,
-      total: total.toFixed(dedPlaces),
-      balance: balance.toFixed(dedPlaces),
+      total: total > 0 ? total.toFixed(dedPlaces) : '',
+      balance: total > 0 ? balance.toFixed(dedPlaces) : '',
       scheduledDeduction: scheduled.toFixed(dedPlaces),
-      deductionStatus: total > 0 && balance <= 0 ? 'Terminated — balance settled' : ended ? 'Terminated — end date reached' : draft.holdDate ? 'On hold' : 'Active',
+      deductionStatus: total > 0 && balance <= 0 ? 'Paid' : ended ? 'Terminated — end date reached' : draft.holdDate ? 'On hold' : 'Active',
     };
   }
   return draft;
@@ -528,13 +632,16 @@ function recalculateSection(section, rows, context = {}) {
       // The ceiling is the one of the De Minimis Benefit set in Earning Configuration (by name when none is set).
       const key = row.deMinimisBenefit || configured('earnings').find(item => item.name === row.name)?.deMinimisBenefit || row.name || row.code;
       const consumed = used.get(key) || 0;
+      // A % of Minimum Wage or Per Day ceiling depends on the place and the overtime days, so payroll works it out.
+      const rule = deMinimisRules(effectiveVersion('deMinimis', toIsoDate(row.effectiveDate) || new Date().toISOString().slice(0, 10))).find(item => item.name === key || item.code === key);
+      if (rule && (rule.unit === DM_UNIT_PERCENT || rule.frequency === 'Daily')) return { ...row, nonTaxableAmount: '', taxableAmount: '', thresholdNote: '' };
       const split = deMinimisSplit(key, row.amount, consumed, row.effectiveDate);
       used.set(key, consumed + split.nonTaxable);
       return {
         ...row,
         nonTaxableAmount: split.nonTaxable.toFixed(2),
         taxableAmount: split.taxable.toFixed(2),
-        thresholdNote: !split.rule ? 'No De Minimis ceiling configured' : split.taxable > 0 ? `Excess ${split.rule.excessTreatment.toLowerCase()}` : '',
+        thresholdNote: !split.rule ? 'No De Minimis ceiling configured' : split.taxable > 0 ? 'Excess is taxable' : '',
       };
     });
   }
@@ -565,7 +672,9 @@ function deMinimisStanding(draft, employeeCode) {
       const key = localStorage.key(index);
       if (!key || !key.startsWith('atlas-payroll-runs-v1')) continue;
       const saved = JSON.parse(localStorage.getItem(key));
-      (Array.isArray(saved) ? saved : []).filter(run => run.status !== 'Cancelled' && String(toIsoDate(run.periodEnd || run.payoutDate) || '').startsWith(year)).forEach(run => {
+      // Used Threshold counts the ceiling's own period: the month for Monthly, the half year for Semi-Annual, else the year.
+      const inPeriod = run => { const end = String(toIsoDate(run.periodEnd || run.payoutDate) || ''); return rule?.frequency === 'Monthly' ? end.slice(0, 7) === asOf.slice(0, 7) : rule?.frequency === 'Semi-Annual' ? semesterOf(end) === semesterOf(asOf) : end.startsWith(year); };
+      (Array.isArray(saved) ? saved : []).filter(run => run.status !== 'Cancelled' && inPeriod(run)).forEach(run => {
         const line = (run.result?.lines || []).find(item => item.employeeId === rostered.employeeId && item.status === 'Computed');
         // Every earning tagged with the same De Minimis Benefit shares its threshold, so Used Threshold adds them all.
         (line?.earnings || []).filter(item => item.name === draft.name || (item.classification === 'De Minimis'
@@ -575,11 +684,15 @@ function deMinimisStanding(draft, employeeCode) {
     }
   } catch { /* an unreadable store means nothing is known to be used */ }
   if (!rule) return { deMinimisThreshold: 'No threshold set for this benefit', deMinimisBasis: '—', deMinimisPaid: paid, deMinimisUsed: money(used), deMinimisRemaining: '—' };
+  // A % of Minimum Wage or Per Day ceiling is worked out per payroll, so there is no running Remaining Threshold.
+  if (rule.unit === DM_UNIT_PERCENT || rule.frequency === 'Daily') return { deMinimisThreshold: rule.unit === DM_UNIT_PERCENT ? `${rule.ceiling}% of minimum wage` : money(rule.ceiling), deMinimisBasis: rule.frequency, deMinimisPaid: paid, deMinimisUsed: money(used), deMinimisRemaining: 'Worked out in each payroll' };
   return { deMinimisThreshold: money(rule.ceiling), deMinimisBasis: rule.frequency, deMinimisPaid: paid, deMinimisUsed: money(used), deMinimisRemaining: money(Math.max(0, rule.ceiling - used)) };
 }
 
 const REMARKS_MAX = 250;
 const PAY_ITEM_SECTIONS = ['earnings', 'bonuses', 'deductions', 'loans'];
+// The entries that show Multi-currency Details when the employee has more than one currency (Employee Record › Multi-Currency).
+const MULTI_CURRENCY_SECTIONS = ['earnings', 'bonuses', 'deductions', 'loans'];
 const POSTED_RUN_STATUSES = ['Posted', 'Locked'];
 /** Every field of a section a user can see or filter on: the table columns first, then the form fields the table leaves out. */
 function allFieldsOf(section) {
@@ -657,7 +770,9 @@ function applicableLoanNames(employee) {
 }
 
 function EntryModal({ section, record, onClose, onSave, preview, setup = {}, employee = null, left = 0, limited = false }) {
-  const [draft, setDraft] = useState(() => normalizePayrollRecord(section, { dateCreated: createdToday(), ...(section.key === 'basicPay' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Per Year', workHours: String(setup.workHours || 8) } : {}), ...(section.key === 'costAllocation' && !record?.id ? { percentage: String(left) } : {}), ...(section.key === 'allowances' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Work Days per Year', workHours: String(setup.workHours || 8), effectiveDate: today } : {}), ...(section.key === 'bonuses' && !record?.id ? { annualThreshold: String(referenceValues('bonus-ceilings', 'ceiling')[0] || ''), effectiveDate: today } : {}), ...(section.key === 'earnings' && !record?.id && setup.paymentMode ? { paymentMode: setup.paymentMode } : {}), ...(section.key === 'earnings' && !record?.id ? { currency: employeeCurrencies(employee?.id)[0], splitBy: 'Percentage' } : {}), ...record, ...(section.key === 'earnings' ? { currencies: employeeCurrencies(employee?.id) } : {}) }));
+  // The Basic Pay rates follow the company formulas in force for this employee's Employee Group (17 Dec 2026).
+  const normalizeFor = (sec, row) => normalizePayrollRecord(sec, row, employee?.id || '');
+  const [draft, setDraft] = useState(() => normalizeFor(section, { dateCreated: createdToday(), ...(section.key === 'basicPay' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Per Year', workHours: String(setup.workHours || 8) } : {}), ...(section.key === 'costAllocation' && !record?.id ? { percentage: String(left) } : {}), ...(section.key === 'allowances' && !record?.id ? { workDays: String(setup.workDays || 261), workDaysType: 'Work Days per Year', workHours: String(setup.workHours || 8), effectiveDate: today } : {}), ...(section.key === 'bonuses' && !record?.id ? { annualThreshold: String(referenceValues('bonus-ceilings', 'ceiling')[0] || ''), effectiveDate: today } : {}), ...(['earnings', 'deductions', 'loans'].includes(section.key) && !record?.id && setup.paymentMode ? { paymentMode: setup.paymentMode } : {}), ...(MULTI_CURRENCY_SECTIONS.includes(section.key) && !record?.id ? { currency: employeeCurrencies(employee?.id)[0], splitBy: 'Percentage' } : {}), ...record, ...(MULTI_CURRENCY_SECTIONS.includes(section.key) ? { currencies: employeeCurrencies(employee?.id) } : {}) }));
   const [reason, setReason] = useState('');
   // Pay-affecting sections keep an employee-level audit, with optional remarks.
   const audited = AUDITED_SECTIONS.includes(section.key);
@@ -668,7 +783,7 @@ function EntryModal({ section, record, onClose, onSave, preview, setup = {}, emp
   // De Minimis threshold, basis, used and remaining, shown read-only on a Fixed Earning (not stored with it).
   const shown = section.key === 'earnings' ? { ...draft, ...deMinimisStanding(draft, employee?.id) } : draft;
   const ceilingWarning = draft.classification === 'De Minimis' && previewed?.thresholdNote
-    ? (Number(previewed.taxableAmount) > 0 ? `Over the De Minimis ceiling: ₱ ${Number(previewed.nonTaxableAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })} stays non-taxable and ₱ ${Number(previewed.taxableAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })} is ${previewed.thresholdNote.replace(/^Excess /, '')}.` : `${previewed.thresholdNote} for ${draft.name || 'this benefit'} — the whole amount will be treated as taxable.`)
+    ? (Number(previewed.taxableAmount) > 0 ? `Over the De Minimis ceiling: ₱ ${Number(previewed.nonTaxableAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })} stays non-taxable and ₱ ${Number(previewed.taxableAmount).toLocaleString(undefined, { minimumFractionDigits: 2 })} ${previewed.thresholdNote.replace(/^Excess /, '')}.` : `${previewed.thresholdNote} for ${draft.name || 'this benefit'} — the whole amount stays non-taxable.`)
     : '';
   // MWE: warn while the rate is typed when it falls below the minimum wage for the place and date.
   const mweWarning = (() => {
@@ -681,8 +796,8 @@ function EntryModal({ section, record, onClose, onSave, preview, setup = {}, emp
   // Computed values (rates, totals, balances, codes) follow the entry as it is filled in.
   // Changing one MWE place field clears the narrower choices below it, which may no longer apply.
   const narrower = key => (section.key === 'basicPay' && MWE_PLACE_FIELDS.includes(key) ? Object.fromEntries(MWE_PLACE_FIELDS.slice(MWE_PLACE_FIELDS.indexOf(key) + 1).map(field => [field, ''])) : null);
-  const change = (key, value) => setDraft(previous => normalizePayrollRecord(section, { ...previous, ...narrower(key), ...(key === 'name' ? (section.key === 'earnings' ? earningDefaults(value) : section.key === 'bonuses' ? bonusDefaults(value) : {}) : {}), ...(key === 'splitBy' ? { currencySplit: {} } : {}), [key]: value }));
-  return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><section className="modal employee-entry-modal" role="dialog" aria-modal="true" aria-label={`${record?.id ? 'Edit' : 'Add'} ${section.title.replace('13th Month Pay and ', '')}`}><header><h2>{record?.id ? 'Edit' : 'Add'} {section.title.replace('13th Month Pay and ', '')}</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header><form onSubmit={e => { e.preventDefault(); onSave(normalizePayrollRecord(section, draft), hasRemarksField ? String(draft.remarks || '').trim() : reason.trim()); }}>{ceilingWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{ceilingWarning}</p>}{mweWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{mweWarning}</p>}{limited && <p className="lifecycle-warning" role="note">Used in a posted payroll: only Hold Date and Remarks can be changed. To change anything else, add a new entry with a new Effectivity Date.</p>}<div className="employee-form-grid" data-section={section.key}>{section.fields.filter(field => typeof field[4] !== 'function' || field[4](shown)).map(field => section.key === 'basicPay' && ['periodStart', 'periodEnd'].includes(field[0]) ? [field[0], field[1], field[2], periodsForFrequency(setup.paymentMode), field[4]] : section.key === 'loans' && field[0] === 'payItem' ? [field[0], field[1], field[2], draft => (draft.loanSource === 'Government Loan' ? field[3](draft) : applicableLoanNames(employee)), field[4]] : field).map(field => { const fixed = limited && !['holdDate', 'remarks'].includes(field[0]) && !['heading', 'status'].includes(field[2]); const required = !fixed && isRequired(section, field, shown); return <label key={field[0]} className={`ef-${field[0]}`}>{field[1]} {required && <span className="required">*</span>}{fixed ? <input value={plainValue(field[0], shown[field[0]])} readOnly aria-label={`${field[1]} (locked)`} /> : <InputField field={field} draft={shown} value={shown[field[0]]} required={required} onChange={value => change(field[0], value)} />}{section.key === 'earnings' && field[0] === 'amount' && !fixed && computesInPayroll(shown.name) && <small className="field-hint">Optional: leave blank and payroll computes it from Earning Configuration (Auto-compute). A typed amount is paid as typed.</small>}</label>; })}{audited && !hasRemarksField && <label className="employee-change-reason">Remarks<textarea value={reason} placeholder="Optional — kept in the employee change history." onChange={event => setReason(event.target.value)} /></label>}</div><footer className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={onClose}>Cancel</button><button className="button primary">{record?.id ? 'Save' : 'Add'}</button></footer></form></section></div>;
+  const change = (key, value) => setDraft(previous => normalizeFor(section, { ...previous, ...narrower(key), ...(key === 'name' ? (section.key === 'earnings' ? earningDefaults(value) : section.key === 'bonuses' ? bonusDefaults(value) : {}) : {}), ...(key === 'loanSource' && section.key === 'loans' ? { payItem: '' } : {}), ...(key === 'splitBy' ? { currencySplit: {} } : {}), [key]: value }));
+  return <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}><section className="modal employee-entry-modal" role="dialog" aria-modal="true" aria-label={`${record?.id ? 'Edit' : 'Add'} ${section.title.replace('13th Month Pay and ', '')}`}><header><h2>{record?.id ? 'Edit' : 'Add'} {section.title.replace('13th Month Pay and ', '')}</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X /></button></header><form onSubmit={e => { e.preventDefault(); onSave(normalizeFor(section, draft), hasRemarksField ? String(draft.remarks || '').trim() : reason.trim()); }}>{ceilingWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{ceilingWarning}</p>}{mweWarning && <p className="lifecycle-warning deminimis-warning" role="alert">{mweWarning}</p>}{['basicPay', 'allowances', 'loans'].includes(section.key) && draft.ratesFormula && <p className="field-hint basic-pay-formula-note" role="note">Company formula used {section.key === 'loans' ? 'for the interest' : 'for the rates'}: {draft.ratesFormula}.</p>}{['basicPay', 'allowances'].includes(section.key) && draft.ratesProblem && <p className="lifecycle-warning" role="alert">{draft.ratesProblem}</p>}{limited && <p className="lifecycle-warning" role="note">Used in a posted payroll: only Hold Date and Remarks can be changed. To change anything else, add a new entry with a new Effectivity Date.</p>}<div className="employee-form-grid" data-section={section.key}>{section.fields.filter(field => typeof field[4] !== 'function' || field[4](shown)).map(field => section.key === 'basicPay' && ['periodStart', 'periodEnd'].includes(field[0]) ? [field[0], field[1], field[2], periodsForFrequency(setup.paymentMode), field[4]] : section.key === 'loans' && field[0] === 'payItem' ? [field[0], field[1], field[2], draft => (draft.loanSource === 'Government Loan' ? field[3](draft) : applicableLoanNames(employee)), field[4]] : field).map(field => { const fixed = limited && !['holdDate', 'remarks'].includes(field[0]) && !['heading', 'status'].includes(field[2]); const required = !fixed && isRequired(section, field, shown); return <label key={field[0]} className={`ef-${field[0]}`}>{field[1]} {required && <span className="required">*</span>}{fixed ? <input value={plainValue(field[0], shown[field[0]])} readOnly aria-label={`${field[1]} (locked)`} /> : <InputField field={field} draft={shown} value={shown[field[0]]} required={required} onChange={value => change(field[0], value)} />}{section.key === 'earnings' && field[0] === 'amount' && !fixed && computesInPayroll(shown.name) && <small className="field-hint">Optional: leave blank and payroll computes it from Earning Configuration (Auto-compute). A typed amount is paid as typed.</small>}</label>; })}{audited && !hasRemarksField && <label className="employee-change-reason">Remarks<textarea value={reason} placeholder="Optional — kept in the employee change history." onChange={event => setReason(event.target.value)} /></label>}</div><footer className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={onClose}>Cancel</button><button className="button primary">{record?.id ? 'Save' : 'Add'}</button></footer></form></section></div>;
 }
 
 function ConfirmDelete({ name, onClose, onDelete, askReason = false }) {
@@ -759,7 +874,7 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
     const entryIssues = entryProblems(section.key, draft, section.fields, section.fields.filter(field => isRequired(section, field, draft)).map(field => field[0]), { rows, hireDate: employee?.hireDate });
     if (entryIssues.length) { notify({ type: 'error', message: entryIssues[0] }); return; }
     // An entry a posted payroll used keeps its split; only Hold Date and Remarks are being changed.
-    if (section.key === 'earnings' && (draft.currencies || []).length > 1 && !(draft.id && usedBy.has(draft.id))) {
+    if (MULTI_CURRENCY_SECTIONS.includes(section.key) && (draft.currencies || []).length > 1 && !(draft.id && usedBy.has(draft.id))) {
       const split = draft.currencySplit || {};
       if (draft.currencies.some(item => !String(split[item] ?? '').trim() || Number.isNaN(Number(split[item])))) { notify({ type: 'error', message: `Enter the ${draft.splitBy === 'Amount' ? 'amount' : 'percentage'} for each currency.` }); return; }
       if (draft.splitBy !== 'Amount' && Math.abs(draft.currencies.reduce((sum, item) => sum + Number(split[item]), 0) - 100) > 0.001) { notify({ type: 'error', message: 'The currency percentages must total 100%.' }); return; }
@@ -854,16 +969,16 @@ function EmployeeSection({ section, rows, setRows, notify, initiallyOpen, onOpen
         if (Object.keys(row).length <= 1) errors.push({ row: index + 2, reason: `No ${section.title} value on this row.` });
         // A Fixed Earning without a Payment Mode takes the employee's; several Frequency periods in one cell are separated by semicolons.
         if (section.key === 'earnings') { if (!row.currency) row.currency = employeeCurrencies(employee?.id)[0]; if (!row.paymentMode && setup.paymentMode) row.paymentMode = setup.paymentMode; if (row.frequency) row.frequency = row.frequency.replaceAll(';', ','); }
-        return normalizePayrollRecord(section, row);
+        return normalizePayrollRecord(section, row, employee?.id || '');
       });
       const added = parsed.filter(row => Object.keys(row).length > 1);
       if (['basicPay', 'earnings', 'bonuses', 'deductions', 'loans'].includes(section.key)) {
-        const required = section.fields.filter(field => isRequired(section, field)).map(field => field[0]);
+        const requiredOf = row => section.fields.filter(field => isRequired(section, field, row)).map(field => field[0]);
         const seenDates = new Set(rows.map(row => toIsoDate(row.effectiveDate)).filter(Boolean));
         added.forEach((row, index) => {
           const line = index + 2;
           // A field the form hides for this row (the MWE place when MWE is No) is not required of it either.
-          required.filter(key => { const shown = section.fields.find(field => field[0] === key)?.[4]; return typeof shown !== 'function' || shown(row); }).forEach(key => { if (!String(row[key] ?? '').trim()) errors.push({ row: line, field: section.fields.find(field => field[0] === key)?.[1] || key, value: '', reason: 'Required.' }); });
+          requiredOf(row).filter(key => { const shown = section.fields.find(field => field[0] === key)?.[4]; return typeof shown !== 'function' || shown(row); }).forEach(key => { if (!String(row[key] ?? '').trim()) errors.push({ row: line, field: section.fields.find(field => field[0] === key)?.[1] || key, value: '', reason: 'Required.' }); });
           entryProblems(section.key, row, section.fields, []).forEach(problem => errors.push({ row: line, field: problem.split(' must')[0], reason: problem }));
           section.fields.filter(field => field[2] === 'select' && row[field[0]]).forEach(field => { const options = typeof field[3] === 'function' ? field[3](row) : field[3]; if (Array.isArray(options) && !options.includes(row[field[0]])) errors.push({ row: line, field: field[1], value: row[field[0]], reason: `Use one of: ${options.join(', ')}.` }); });
           if (section.key === 'basicPay') {
@@ -1078,7 +1193,77 @@ function defaultSectionRows(hrm, personId, section) {
 
 function storedSectionRows(store, hrm, personId, section) {
   const stored = store[personId]?.[section.key];
-  return (Array.isArray(stored) ? stored : defaultSectionRows(hrm, personId, section)).map(row => normalizePayrollRecord(section, row));
+  const rows = Array.isArray(stored) ? stored : defaultSectionRows(hrm, personId, section);
+  // Basic Pay: the entry with the latest Effectivity Date is the current one.
+  const latest = section.key === 'basicPay' ? rows.reduce((best, row) => (toIsoDate(row.effectiveDate || row.dateCreated) > toIsoDate(best?.effectiveDate || best?.dateCreated) ? row : best), rows[0]) : null;
+  return rows.map(row => normalizePayrollRecord(section, row, personId, !latest || row === latest));
+}
+
+/* ------------------------------------------------- audit of rates a company formula changed (17 Dec 2026) */
+
+const FORMULA_RATE_AUDIT_KEY = 'atlas-formula-rate-audit-v1';
+const FORMULA_RATE_FIELDS = Object.freeze({
+  basicPay: [['annualRate', 'Annual Rate'], ['monthlyRate', 'Monthly Rate'], ['dailyRate', 'Daily Rate'], ['hourlyRate', 'Hourly Rate'], ['minuteRate', 'Per Minute Rate']],
+  allowances: [['annualRate', 'Annual Rate'], ['monthlyRate', 'Monthly Rate'], ['dailyRate', 'Daily Rate'], ['hourlyRate', 'Hourly Rate'], ['minuteRate', 'Per Minute Rate']],
+  loans: [['interest', 'Interest']],
+});
+const FORMULA_RATE_INPUTS = ['amount', 'payType', 'unitBasis', 'workDays', 'workHours', 'effectiveDate', 'principal', 'interestRate', 'terms', 'startDate', 'payItem', 'name'];
+
+/** What the built-in computation gives for a row, for the "from" side of the first change a formula makes. */
+function builtInRates(sectionKey, row) {
+  const places = readPayrollRounding().basicPay;
+  const fixed = value => roundTo(value, places).toFixed(places);
+  if (sectionKey === 'loans') return { interest: String(Math.round(loanInterest({ principal: row.principal, rate: row.interestRate, terms: row.terms }).interest * 100) / 100) };
+  const rates = sectionKey === 'basicPay'
+    ? basicPayRates({ amount: row.amount, payType: row.payType, workDays: row.workDays, workHours: row.workHours })
+    : allowanceRates({ amount: row.amount, unitBasis: row.unitBasis, workDays: row.workDays, workHours: row.workHours });
+  return { annualRate: fixed(rates.annualRate), monthlyRate: fixed(rates.monthlyRate), dailyRate: fixed(rates.dailyRate), hourlyRate: fixed(rates.hourlyRate), minuteRate: fixed(rates.minuteRate) };
+}
+
+/**
+ * The Employee Masterfile works out Basic Pay rates, Variable Allowances rates and loan interest on reading, so a
+ * company formula that comes into force (or stops, or is changed) changes them without anyone editing the record.
+ * This records each such change once, in the employee's change history (section History) and in Core › Audit Log,
+ * as done by System with the formula named. A change the user made to the record itself is not logged here: their
+ * own edit is already in the history. In Atlas this runs as a job on each Effectivity Date.
+ */
+export function syncFormulaRateAudit({ store = readEmployeePayrollStore(), hrm = null, people = null, companyId = readActiveCompanyId() } = {}) {
+  let state = {};
+  try { state = JSON.parse(localStorage.getItem(FORMULA_RATE_AUDIT_KEY) || '{}') || {}; } catch { state = {}; }
+  let roster = people;
+  if (!roster) { try { roster = JSON.parse(localStorage.getItem(MASTERFILE_STORAGE_KEY)) || employees; } catch { roster = employees; } }
+  let data = hrm;
+  if (!data) { try { data = readHrmData(); } catch { data = null; } }
+  let logged = 0;
+  const sections = sectionDefinitions.filter(section => FORMULA_RATE_FIELDS[section.key]);
+  roster.forEach(person => sections.forEach(section => {
+    storedSectionRows(store, data, person.id, section).forEach(row => {
+      const key = `${companyId}|${person.id}|${section.key}|${row.id}`;
+      const fields = FORMULA_RATE_FIELDS[section.key];
+      const values = Object.fromEntries(fields.map(([field]) => [field, String(row[field] ?? '')]));
+      const input = JSON.stringify(FORMULA_RATE_INPUTS.map(field => row[field] ?? ''));
+      const formula = row.ratesFormula || '';
+      const previous = state[key];
+      const before = previous ? previous.values : formula ? builtInRates(section.key, row) : null;
+      state[key] = { input, formula, values };
+      if (!before || (previous && previous.input !== input)) return;
+      if (previous && previous.formula === formula && fields.every(([field]) => previous.values[field] === values[field])) return;
+      const changes = fields.filter(([field]) => String(before[field] ?? '') !== values[field]).map(([field, label]) => ({ field, label, from: String(before[field] ?? ''), to: values[field] }));
+      if (!changes.length) return;
+      const item = section.key === 'loans' ? row.payItem || 'Loan' : section.key === 'allowances' ? row.name || 'Variable allowance' : `Basic Pay effective ${(iso => (/^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(0, 4)}` : iso))(toIsoDate(row.effectiveDate) || String(row.effectiveDate || ''))}`.trim();
+      const reason = formula ? `Company formula in force: ${formula}.` : 'The company formula no longer applies; the built-in computation is used again.';
+      logEmployeeChange({ employeeId: person.id, section: section.key, action: 'Recomputed', item, reason, changes, actor: 'System' });
+      appendAuditEvent({
+        companyId, actor: 'System', employeeCode: person.id, microservice: 'Core', module: 'Employee Masterfile', action: 'RecomputedByFormula',
+        entityType: section.title, entityId: `${person.id} · ${item}`,
+        summary: `${person.name || person.id}: ${section.title} ${changes.map(change => `${change.label} ${change.from} → ${change.to}`).join(', ')}. ${reason}`,
+        before: Object.fromEntries(changes.map(change => [change.label, change.from])), after: Object.fromEntries(changes.map(change => [change.label, change.to])),
+      });
+      logged += 1;
+    });
+  }));
+  try { localStorage.setItem(FORMULA_RATE_AUDIT_KEY, JSON.stringify(state)); } catch { /* preview quota */ }
+  return logged;
 }
 
 function ytdContextFor(store, hrm, personId) {
@@ -1136,10 +1321,15 @@ export function EmployeeMasterfile({ onBack, onNavigate, notify, company, compan
   const [exportMenu, setExportMenu] = useState(false);
   const [customExport, setCustomExport] = useState(false);
   useEffect(() => writeEmployeePayrollStore(store), [store]);
+  // 17 Dec 2026: rates a company formula changed (Basic Pay, Variable Allowances, loan interest) go to the history and Audit Log.
+  useEffect(() => { try { syncFormulaRateAudit({ store, hrm, people: employeeList, companyId: company?.companyId || readActiveCompanyId() }); } catch { /* the audit never blocks the screen */ } }, [store, employeeList, company?.companyId]);
   // Saving also refreshes the employee list the configuration and policy screens pick from.
   useEffect(() => { localStorage.setItem(MASTERFILE_STORAGE_KEY, JSON.stringify(employeeList)); refreshEmployeeDirectory(employeeList); }, [employeeList]);
   const employee = useMemo(() => employeeList.find(item => item.id === employeeId) || employeeList[0] || employees[0], [employeeId, employeeList]);
-  const updateRows = (key, rows) => setStore(previous => ({ ...previous, [employee.id]: { ...(previous[employee.id] || {}), [key]: rows } }));
+  // Saving Loans also notes the approved loans known now (loansSeen), so payroll still collects a loan approved later
+  // while a loan removed here stays removed.
+  const knownLoanRefs = () => { const rostered = employeeRoster.find(item => item.code === employee.id); return (hrm?.loanInquiries || []).filter(row => rostered && row.employeeId === rostered.employeeId).flatMap(row => [row.transactionNumber, row.id]).filter(Boolean).map(String); };
+  const updateRows = (key, rows) => setStore(previous => ({ ...previous, [employee.id]: { ...(previous[employee.id] || {}), [key]: rows, ...(key === 'loans' ? { loansSeen: [...new Set([...(previous[employee.id]?.loansSeen || []), ...knownLoanRefs()])] } : {}) } }));
   // YTD utilisation the ceiling rules consume (§10.1). The latest recorded
   // year is what the current payroll year draws its remaining threshold from.
   const payrollContext = ytdContextOf(employee);

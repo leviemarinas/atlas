@@ -1,3 +1,4 @@
+import { withPolicyCodes } from './policyCodes.js';
 import { requirementRuleSeeds } from './requirementsCatalog.js';
 
 export const policyStorageKey = companyId => `atlas-company-rules-v3:${companyId || 'default'}`;
@@ -23,7 +24,7 @@ export function readManagedPolicies(companyId, storage = globalThis.localStorage
   try {
     const scoped = JSON.parse(storage?.getItem(policyStorageKey(companyId)) || 'null');
     const legacy = companyId === 'cmp-abc-001' ? JSON.parse(storage?.getItem('atlas-company-rules-v3') || 'null') : null;
-    const saved = Array.isArray(scoped) ? scoped : Array.isArray(legacy) ? legacy : [];
+    const saved = (Array.isArray(scoped) ? scoped : Array.isArray(legacy) ? legacy : []).map(withPolicyCodes);
     const missing = requirementRuleSeeds.filter(seed => !saved.some(policy => (policy.policyCode || policy.parameter) === seed.policyCode));
     return [...missing, ...saved].map((policy, index) => normalizePolicy(policy, index, companyId));
   } catch {

@@ -437,16 +437,16 @@ export function toParameterKey(label) {
 export const codeParameterScopes = {
   // `enabled` is the engine's own on/off switch, shared by every code on the
   // engine, so it is not counted as a parameter any single code governs.
-  'THP-001': { governs: 'Protected minimum net pay', keys: ['employeeGroup', 'base', 'thresholdType', 'threshold', 'autoDefer', 'carryForward', 'payslipTagging', 'notifyEmployee'] },
-  'THP-002': { governs: 'Deduction, loan and attendance caps', keys: ['employeeGroup', 'priorityChoice', 'deductionCapEnabled', 'deductionCapBase', 'deductionCapType', 'deductionCap', 'loanCapBase', 'loanCapType', 'loanCap', 'attendanceCapBase', 'attendanceCapType', 'attendanceCap'] },
-  'DEF-001': { governs: 'Carry-forward and staggered recovery of outstanding amounts', keys: ['carryForward', 'notifyEmployee', 'method', 'frequency', 'installments', 'fixedAmount', 'staggerThreshold', 'requiresApproval', 'approvalRole', 'authorization', 'notificationChannel', 'keepOriginalDueDate'] },
-  'RET-001': { governs: 'Statutory eligibility and benefit basis', keys: ['employeeGroup', 'salaryBasis', 'dailyRateDivisor', 'statutoryDays', 'minimumAge', 'compulsoryAge', 'minimumServiceYears', 'rounding'] },
-  'RET-002': { governs: 'Company plan and more-beneficial comparison', keys: ['planType', 'companyDays', 'additionalBenefits', 'earlyRetirementAge', 'minimumGuarantee', 'maximumCap', 'taxExemption', 'companyPlanApproved'] },
-  'RET-003': { governs: 'Retirement salary basis and service history', keys: ['salaryBasisSource', 'salaryBasisEarnings', 'serviceHistoryRule'] },
-  'FIN-001': { governs: 'Final pay components, earnings and offsets', keys: ['employeeGroup', 'includeUnpaidSalary', 'includeProratedThirteenth', 'includeSILConversion', 'includeSeparationPay', 'includeRetirementPay', 'includeFinalTax', 'includeConvertibleLeave', 'includeCashBondReturn', 'includeGratuity', 'includedEarnings', 'includedDeductions', 'autoOffsetDeductions', 'negativeNetPayRule'] },
-  'FIN-002': { governs: 'Separation pay by reason for leaving', keys: ['separationRules', 'leaveConversionRule', 'dailyRateDivisor'] },
-  'FIN-003': { governs: 'Final pay hierarchy and statutory treatment', keys: ['hierarchySource', 'statutoryRule', 'governmentLoanRule', 'companyLoanRule', 'advanceThirteenthRule', 'lastCutoffRule', 'notifyAdmin'] },
-  'GUP-001': { governs: 'Guaranteed net and tax method' },
+  'PE-THP-001': { governs: 'Protected minimum net pay', keys: ['employeeGroup', 'base', 'thresholdType', 'threshold', 'autoDefer', 'carryForward', 'payslipTagging', 'notifyEmployee'] },
+  'PE-THP-002': { governs: 'Deduction, loan and attendance caps', keys: ['employeeGroup', 'priorityChoice', 'deductionCapEnabled', 'deductionCapBase', 'deductionCapType', 'deductionCap', 'loanCapBase', 'loanCapType', 'loanCap', 'attendanceCapBase', 'attendanceCapType', 'attendanceCap'] },
+  'PE-DEF-001': { governs: 'Carry-forward and staggered recovery of outstanding amounts', keys: ['carryForward', 'notifyEmployee', 'method', 'frequency', 'installments', 'fixedAmount', 'staggerThreshold', 'requiresApproval', 'approvalRole', 'authorization', 'notificationChannel', 'keepOriginalDueDate'] },
+  'PE-RET-001': { governs: 'Statutory eligibility and benefit basis', keys: ['employeeGroup', 'salaryBasis', 'dailyRateDivisor', 'statutoryDays', 'minimumAge', 'compulsoryAge', 'minimumServiceYears', 'rounding'] },
+  'PE-RET-002': { governs: 'Company plan and more-beneficial comparison', keys: ['planType', 'companyDays', 'additionalBenefits', 'earlyRetirementAge', 'minimumGuarantee', 'maximumCap', 'taxExemption', 'companyPlanApproved'] },
+  'PE-RET-003': { governs: 'Retirement salary basis and service history', keys: ['salaryBasisSource', 'salaryBasisEarnings', 'serviceHistoryRule'] },
+  'PE-FIN-001': { governs: 'Final pay components, earnings and offsets', keys: ['employeeGroup', 'includeUnpaidSalary', 'includeProratedThirteenth', 'includeSILConversion', 'includeSeparationPay', 'includeRetirementPay', 'includeFinalTax', 'includeConvertibleLeave', 'includeCashBondReturn', 'includeGratuity', 'includedEarnings', 'includedDeductions', 'autoOffsetDeductions', 'negativeNetPayRule'] },
+  'PE-FIN-002': { governs: 'Separation pay by reason for leaving', keys: ['separationRules', 'leaveConversionRule', 'dailyRateDivisor'] },
+  'PE-FIN-003': { governs: 'Final pay hierarchy and statutory treatment', keys: ['hierarchySource', 'statutoryRule', 'governmentLoanRule', 'companyLoanRule', 'advanceThirteenthRule', 'lastCutoffRule', 'notifyAdmin'] },
+  'PE-GUP-001': { governs: 'Guaranteed net and tax method' },
 };
 
 const inferGroup = key => {

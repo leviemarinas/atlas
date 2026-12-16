@@ -296,7 +296,9 @@ test('an uploaded conversion pays an employee with no HRM engagement and replace
   assert.ok(replaced.exceptions.some(item => /replace the 8 days HRM holds/.test(item.message)));
 });
 
-test('converted days are non-taxable up to ten, and the excess is taxable', () => {
+test('converted days are non-taxable up to the statutory days, and the excess is taxable', () => {
+  // 10 Dec 2026: the threshold is the company's De Minimis Leave Threshold (Services Information > Payroll); without one, the
+  // Unused Leave Conversion row of the De Minimis statutory table: 10 days for this 2025 payroll (RR 11-2018), 12 from 2026.
   const employee = sample();
   const line = lineFor(employee, transaction(conversionConfig()), context({ leaveBalances: [hrmBalance(employee, 13)] }));
   const nonTaxable = line.earnings.find(item => item.code === 'LVC-NT');

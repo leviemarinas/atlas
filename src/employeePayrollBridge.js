@@ -116,6 +116,102 @@ export function loanEndFromTerms(start, terms) {
   return /^\d{4}-/.test(String(start)) ? `${y}-${m}-${d}` : `${m}/${d}/${y}`;
 }
 
+/* ------------------------------------------------- deduction and loan schedules (11 Dec 2026) */
+
+const isoOf = date => date.toISOString().slice(0, 10);
+const lastDayOf = (year, month) => new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+
+/**
+ * The payout dates a Fixed Deduction or Loan is scheduled on, from its Start month up to `untilIso` (inclusive), by Payment Mode
+ * and Frequency: Semi-monthly on the 15th and the last day (First Half / Second Half pick one); Monthly and Four-weekly on the
+ * last day; Weekly and Bi-weekly every 7 or 14 days from Start (a named week or payroll picks that one in the month); Quarterly
+ * on the last day of the quarter; Yearly on 31 December; One-time once. Other modes are paid like Semi-monthly.
+ * A Period Start of Second Half skips the first half of the Start month.
+ */
+export function scheduledPayouts(row = {}, untilIso = '') {
+  const start = toIso(row.startDate || row.start);
+  if (!start || !untilIso || untilIso < start.slice(0, 7) + '-01') return [];
+  const picked = text(row.frequency).split(',').map(item => item.trim()).filter(Boolean);
+  const every = !picked.length || picked.includes('Every Payroll');
+  const wants = name => every || picked.includes(name);
+  const mode = text(row.paymentMode) || 'Semi-monthly';
+  const [sy, sm] = start.split('-').map(Number);
+  const dates = [];
+  const monthDates = (year, month) => {
+    const last = lastDayOf(year, month - 1);
+    const at = day => `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (mode === 'Monthly' || mode === 'Four-weekly') return [at(last)];
+    if (mode === 'Quarterly') {
+      const quarter = ['First Quarter', 'Second Quarter', 'Third Quarter', 'Fourth Quarter'][Math.floor((month - 1) / 3)];
+      return month % 3 === 0 && wants(quarter) ? [at(last)] : [];
+    }
+    if (mode === 'Yearly') return month === 12 ? [at(31)] : [];
+    const out = [];
+    if (wants('First Half') && !(year === sy && month === sm && text(row.periodStart) === 'Second Half')) out.push(at(15));
+    if (wants('Second Half')) out.push(at(last));
+    return out;
+  };
+  if (mode === 'Weekly' || mode === 'Bi-weekly') {
+    const step = mode === 'Weekly' ? 7 : 14;
+    const names = mode === 'Weekly' ? ['First Week', 'Second Week', 'Third Week', 'Fourth Week', 'Fifth Week'] : ['First Payroll', 'Second Payroll', 'Third Payroll'];
+    for (let day = new Date(`${start}T00:00:00Z`).getTime() + (step - 1) * 86400000; ; day += step * 86400000) {
+      const iso = isoOf(new Date(day));
+      if (iso > untilIso) break;
+      if (wants(names[Math.min(names.length - 1, Math.floor((Number(iso.slice(8, 10)) - 1) / step))])) dates.push(iso);
+    }
+    return dates;
+  }
+  for (let year = sy, month = sm; `${year}-${String(month).padStart(2, '0')}` <= untilIso.slice(0, 7); month === 12 ? (year += 1, month = 1) : (month += 1)) {
+    dates.push(...monthDates(year, month).filter(iso => iso >= start.slice(0, 7) + '-01' && iso <= untilIso));
+    if (mode === 'One-time' && dates.length) return dates.slice(0, 1);
+  }
+  return dates;
+}
+
+/** The day before a date (YYYY-MM-DD). */
+const dayBefore = iso => isoOf(new Date(new Date(`${iso}T00:00:00Z`).getTime() - 86400000));
+
+/** The payouts already due on `asOfIso`: from Start to the earliest of that day, the End Date and the day before the Hold Date. */
+export function payoutsMade(row = {}, asOfIso = '') {
+  const limits = [asOfIso, toIso(row.endDate), toIso(row.holdDate) ? dayBefore(toIso(row.holdDate)) : ''].filter(Boolean).sort();
+  return scheduledPayouts(row, limits[0] || '').length;
+}
+
+/**
+ * Total of a Loan: Principal + Interest; with no Principal, Amortization x the payouts from Start to End Date (the End Date that
+ * Terms fills in). 0 when neither is known.
+ */
+export function totalOfLoan(row = {}) {
+  if (number(row.principal) > 0) return number(row.principal) + number(row.interest);
+  const end = toIso(row.endDate);
+  return end ? number(row.amount) * scheduledPayouts(row, end).length : 0;
+}
+
+/**
+ * Total of a Fixed Deduction: with a Principal, Total Deductions as worked out; else Amount x Number of Deductions; else Total
+ * Deductions typed; else Amount x the payouts from Start to End Date. 0 = open-ended (no set total): it runs until the End Date
+ * or a Hold Date, and has no balance.
+ */
+export function totalOfDeduction(row = {}) {
+  const amount = number(row.amount);
+  if (number(row.principal) > 0) return number(row.total);
+  if (number(row.count) > 0) return amount * number(row.count);
+  if (number(row.total) > 0) return number(row.total);
+  const end = toIso(row.endDate);
+  return end ? amount * scheduledPayouts(row, end).length : 0;
+}
+
+/**
+ * Accumulated Payment (Computed): the amount of deduction or amortization times the payouts already due on `asOfIso`, never
+ * more than the total less Accumulated Payment (Manual). `null` when there is no amount or Start yet (the stored value stays).
+ */
+export function accumulatedComputed(row = {}, total = 0, asOfIso = '') {
+  const amount = number(row.amount);
+  if (!(amount > 0) || !toIso(row.startDate || row.start)) return null;
+  const collected = amount * payoutsMade(row, asOfIso);
+  return total > 0 ? Math.min(collected, Math.max(0, total - number(row.accumulatedManual))) : collected;
+}
+
 /** The basic pay entry in force on a date: the latest one effective on or before it, else the earliest one. */
 export function basicPayInForce(rows = [], onIso = '') {
   const dated = rows.map(row => ({ row, at: toIso(row.effectiveDate) || toIso(row.dateCreated) })).sort((a, b) => a.at.localeCompare(b.at));
@@ -231,12 +327,21 @@ export function ratesOfBasicPay(row = {}) {
 }
 
 const balanceOfDeduction = row => {
-  const amount = number(row.amount);
-  const count = number(row.count);
-  const total = count > 0 ? amount * count : number(row.total);
-  return round2(Math.max(0, total - number(row.accumulated)));
+  // With a Principal Amount the Masterfile works out Total Deductions; Accumulated Payment (Manual) also counts (11 Dec 2026).
+  // A deduction with no set total (open-ended) has no balance: payroll takes the amount until the End Date or a Hold Date.
+  const total = totalOfDeduction(row);
+  return round2(Math.max(0, total - number(row.accumulated) - number(row.accumulatedManual)));
 };
-const balanceOfLoan = row => round2(Math.max(0, number(row.principal) + number(row.interest) - number(row.accumulatedManual) - number(row.accumulatedComputed)));
+// 11 Dec 2026: with no Principal, the total is Amortization x the payouts from Start to End Date.
+const balanceOfLoan = row => round2(Math.max(0, totalOfLoan(row) - number(row.accumulatedManual) - number(row.accumulatedComputed)));
+
+/** Saved Cost Allocation rows with a share above 0 (an Inactive row is left out), as payroll uses them. */
+export function costAllocationRows(rows = []) {
+  return (rows || [])
+    .filter(row => String(row.status || 'Active') !== 'Inactive')
+    .map(row => ({ type: String(row.type || '').trim(), name: String(row.name || '').trim(), percentage: number(String(row.percentage ?? '').replace('%', '')) }))
+    .filter(row => row.name && row.percentage > 0);
+}
 
 /**
  * The employee's payroll inputs, replacing the HR record for every section the employee has entries in.
@@ -262,6 +367,8 @@ export function overlayMasterfile({ employees = [], salaryInformation = [], loan
             ...(next.payroll || {}), payType: rates.payType, monthlyRate: rates.monthlyRate, monthlyBasic: rates.monthlyRate, dailyRate: rates.dailyRate, hourlyRate: rates.hourlyRate,
             annualRate: rates.annualRate, perMinuteRate: rates.perMinuteRate, factorDays: rates.workDays, workHoursPerDay: rates.workHours,
             mwe: row.mwe || 'No', ecolaPerDay: number(row.ecola),
+            // The place on Basic Pay: a % of Minimum Wage De Minimis ceiling uses that place's minimum wage.
+            ...Object.fromEntries(['mweRegion', 'mweLocality', 'mweLocalityName', 'mweClassification', 'mweSector'].filter(key => row[key]).map(key => [key, row[key]])),
             // The Basic Pay entry before the one in force, for an earning computed on Previous Basic Pay.
             previousMonthlyRate: (() => {
               const from = toIso(row.effectiveDate) || toIso(row.dateCreated);
@@ -274,6 +381,9 @@ export function overlayMasterfile({ employees = [], salaryInformation = [], loan
       }
     }
     if (has(entries, 'allowances')) next = { ...next, variableAllowanceEntries: entries.allowances };
+    // Cost Allocation (Payroll Entries), 15 Dec 2026: payroll splits the employee's cost by these rows. Rows are read
+    // only once saved for the employee; without them the whole cost stays on the employee's Cost Center.
+    if (has(entries, 'costAllocation')) next = { ...next, costAllocation: costAllocationRows(entries.costAllocation) };
     if (has(entries, 'ytd')) next = { ...next, ytd: ytdFromRows(entries.ytd, next.ytd || {}, next.ytdPosted || {}, onIso.slice(0, 4)) };
     if (has(entries, 'previousEmployer')) next = { ...next, previousEmployer: previousEmployerFromRows(entries.previousEmployer, onIso.slice(0, 4)) };
     if (has(entries, 'statutory')) next = { ...next, masterfileStatutory: entries.statutory };
@@ -317,17 +427,29 @@ export function overlayMasterfile({ employees = [], salaryInformation = [], loan
     if (has(entries, 'deductions')) {
       out.companyDeductions = entries.deductions.filter(row => counts(row, run)).map(row => ({
         deductionName: row.name, amountOfDeduction: number(row.amount), totalBalance: balanceOfDeduction(row), startDate: toIso(row.startDate), endDate: toIso(row.endDate),
+        ...(totalOfDeduction(row) > 0 ? {} : { openEnded: true }),
       }));
     }
     return out;
   });
 
   const codesWithLoans = new Set(employees.filter(employee => has(entriesOf(employee), 'loans')).map(employee => employee.employeeId));
+  // 10 Dec 2026: an employee's saved Masterfile loans no longer hide loans approved later. The Masterfile notes the
+  // approved loans it knew when Loans was saved (loansSeen); a loan approved after that, with no Masterfile row carrying
+  // its transaction number (Loan Code or Reference Number), is still collected. A loan the Masterfile knew and dropped
+  // stays dropped, and a store saved before loansSeen existed keeps the old rule: the Masterfile replaces them all.
+  const savedRefs = employee => { const entries = entriesOf(employee); if (!Array.isArray(entries.loansSeen)) return null; return new Set([...entries.loans.flatMap(row => [text(row.code), text(row.reference)]), ...entries.loansSeen.map(text)].filter(Boolean)); };
+  const employeeOfId = new Map(employees.map(employee => [employee.employeeId, employee]));
+  const isNewSince = row => { const refs = savedRefs(employeeOfId.get(row.employeeId)); return Boolean(refs) && ![text(row.transactionNumber), text(row.id)].some(ref => ref && refs.has(ref)); };
+  const scheduleOf = (employee, row) => loanSchedules.find(item => item.employeeId === employee.employeeId && [text(item.transactionNumber), text(item.id)].some(ref => ref && (ref === text(row.code) || ref === text(row.reference))));
   const nextLoans = [
-    ...loanSchedules.filter(row => !codesWithLoans.has(row.employeeId)),
+    ...loanSchedules.filter(row => !codesWithLoans.has(row.employeeId) || isNewSince(row)),
     ...employees.filter(employee => codesWithLoans.has(employee.employeeId)).flatMap(employee => entriesOf(employee).loans.filter(row => counts(row, run)).map((row, index) => {
       const balance = balanceOfLoan(row);
+      // A row that came from an approved request keeps its authority to deduct: it is not collected until the employee signs.
+      const schedule = scheduleOf(employee, row);
       return {
+        ...(schedule?.authorityToDeduct ? { authorityToDeduct: schedule.authorityToDeduct } : {}),
         id: row.code || `LN-${employee.code}-${index + 1}`, transactionNumber: row.code || `LN-${employee.code}-${index + 1}`, employeeId: employee.employeeId, employeeCode: employee.code,
         employeeName: employee.name, loanName: row.payItem, loanType: row.loanSource === 'Government Loan' ? 'Government Loan' : 'Company Loan',
         deductionAmount: number(row.amount), balance, status: balance > 0 ? 'ACTIVE' : 'PAID', periodStartDate: toIso(row.startDate), periodEndDate: toIso(row.endDate),
@@ -493,6 +615,23 @@ const OVERTIME_SETUP = Object.freeze({
  * The overtime multipliers the company set up for one employee on a date, by the engine's overtime type.
  * A type the setup does not cover is left out, so the caller falls back to the standard multiplier.
  */
+/** The Overtime record that applies to one engine overtime type for an employee on a date (the one that sets its rate). */
+export function overtimeRecordFor(records = [], employee = {}, onDate = '', type = '') {
+  const onIso = toIso(onDate);
+  const setup = OVERTIME_SETUP[type];
+  if (!setup) return null;
+  const usable = (records || [])
+    .filter(item => (item.status || 'Active') === 'Active' && coversEmployee(item.applicability, employee))
+    .filter(item => (!toIso(item.effectiveDate) || !onIso || toIso(item.effectiveDate) <= onIso) && (!toIso(item.effectiveTo) || !onIso || toIso(item.effectiveTo) >= onIso))
+    .sort((a, b) => toIso(b.effectiveDate).localeCompare(toIso(a.effectiveDate)));
+  const [dayTypes, rateKey] = setup;
+  for (const dayType of dayTypes) {
+    const record = usable.find(item => item.type === dayType && number(item[rateKey]) > 0);
+    if (record) return record;
+  }
+  return null;
+}
+
 export function overtimeMultipliersFor(records = [], employee = {}, onDate = '') {
   const onIso = toIso(onDate);
   const usable = records

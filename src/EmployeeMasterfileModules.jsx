@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { activeCurrencies } from './currencyReference.js';
 import { referenceValues } from './ReferenceTables.jsx';
 import { MASTERFILE_FIELD_DEFINITIONS } from './masterfileFieldDefinitions.js';
+import { MWE_COLUMNS, MWE_RATE_ROWS, mweRegionWageLabel } from './mweRates.js';
+import { readRegisterRows } from './OperationalWorkspaces';
 import {
   CaretDown,
   CaretUp,
@@ -253,11 +255,20 @@ const employmentFields = [
 // Atlas Work Assignment. The deduction switches and overtime limits are kept with the record; payroll takes statutory
 // deductions from Payroll Items and overtime from Timekeeping, so these do not change a payroll.
 const yesNoSelect = ['Yes', 'No'];
+const regionWageChoices = () => {
+  let rows = [];
+  try { rows = readRegisterRows('mweRates'); } catch { rows = []; }
+  if (!rows.length) rows = MWE_RATE_ROWS.map(row => Object.fromEntries(MWE_COLUMNS.map((key, index) => [key, row[index]])));
+  return rows.filter(row => (row.status || 'Active') === 'Active').map(mweRegionWageLabel);
+};
 const workAssignmentFields = [
   ['chargeCodes', 'Employee Charge Codes'], ['site', 'Site', 'select', ref('sites', ['Head Office'])], ['shiftSchedule', 'Shift Schedule (default)'], ['timezone', 'Timezone', 'select', ref('timezone', ['Asia/Manila'])],
   ['workDays', 'Work Days', 'select', ref('work-days-per-year', ['261', '313', '365']), { required: true }], ['division', 'Division', 'select', ref('divisions', ['Product Development']), { required: true }], ['department', 'Department', 'select', ref('departments', ['IT Department']), { required: true }], ['section', 'Section', 'select', ref('sections', ['Engineering']), { required: true }],
   ['jobTitle', 'Job Title', 'select', ref('job-titles', ['Software Engineer']), { required: true }], ['jobLevel', 'Job Level', 'select', ref('job-levels', ['Rank and File']), { required: true }], ['jobGrade', 'Job Grade', 'select', ref('job-grades', ['JG-1']), { required: true }], ['costCenter', 'Cost Center', 'select', ref('cost-centers', ['CC-IT']), { required: true }],
-  ['officeLocation', 'Office Location', 'select', ref('office-location', ['Makati Head Office']), { required: true }], ['officeLocationDate', 'Office Location Effective Date', 'date', [], { required: true }],
+  ['officeLocation', 'Office Location', 'select', ref('office-location', ['Makati Head Office']), { required: true }],
+  // Region Wage (14 Dec 2026): the minimum wage rate of the office's region. For an employee who is not a minimum wage
+  // earner on Basic Pay, payroll uses it as the wage basis of a % of Minimum Wage De Minimis threshold (OT meal).
+  ['regionWage', 'Region Wage (Basis for OT Meal Threshold)', 'select', regionWageChoices], ['officeLocationDate', 'Office Location Effective Date', 'date', [], { required: true }],
   ['maxOtDay', 'Maximum Number of Overtime Hours Per Day', 'number'], ['maxOtWeek', 'Maximum Number of Overtime Hours Per Week', 'number'], ['maxOtMonth', 'Maximum Number of Overtime Hours Per Month', 'number'], ['maxOtCutoff', 'Maximum Number of Overtime Hours Per Timekeeping CutOff', 'number'],
   ['bankCompanyCode', 'Company Bank / Bank Company Code', 'text', [], { required: true }], ['holidayGroupCountry', 'Holiday Group - Country', 'select', ['Philippines', 'Singapore', 'United States'], { required: true }], ['holidayGroupProvince', 'Holiday Group - Province', 'select', ['Metro Manila', 'Cebu', 'Davao del Sur'], { required: true }],
   ['withTax', 'With Withholding Tax Deduction', 'select', yesNoSelect, { required: true }], ['withSss', 'With SSS Contribution Deduction', 'select', yesNoSelect, { required: true }], ['withPhilhealth', 'With PhilHealth Tax Deduction', 'select', yesNoSelect, { required: true }], ['withHdmf', 'With HDMF Contribution Deduction', 'select', yesNoSelect, { required: true }],
