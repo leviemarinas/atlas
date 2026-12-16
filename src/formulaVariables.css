@@ -1,0 +1,16 @@
+/* Settings › Standard Computation Library › Variables: the Add variable form (16 Dec 2026). */
+.variable-form .variable-step { margin: 18px 0 8px; font-size: 14px; font-weight: 700; color: var(--ink, #2b1d4f); }
+.variable-form .variable-step:first-child { margin-top: 0; }
+.variable-form .variable-source-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.variable-form .variable-source { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line, #e4e0ee); border-radius: 10px; cursor: pointer; background: #fff; }
+.variable-form .variable-source.selected { border-color: var(--primary, #5b2a9e); background: var(--primary-soft, #f5effd); }
+.variable-form .variable-source input { margin-top: 3px; }
+.variable-form .variable-source strong { display: block; font-size: 13px; }
+.variable-form .variable-source small { display: block; margin-top: 2px; font-size: 12px; color: var(--muted, #6b6680); line-height: 1.35; }
+.variable-form .link-button { border: 0; background: none; padding: 0; color: var(--primary, #5b2a9e); text-decoration: underline; cursor: pointer; font: inherit; }
+.variable-form .variable-check-result { font-weight: 600; font-size: 13px; }
+.variable-form .variable-more { margin-top: 16px; }
+.variable-form .variable-more summary { cursor: pointer; font-weight: 600; font-size: 13px; margin-bottom: 8px; }
+@media (max-width: 720px) { .variable-form .variable-source-list { grid-template-columns: 1fr; } }
+.variable-form .variable-inline-check { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; align-self: end; padding-bottom: 6px; }
+.variable-form .variable-inline-check .field-hint { flex-basis: 100%; margin: 0; }

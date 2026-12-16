@@ -151,12 +151,13 @@ test('annual withholding follows the TRAIN brackets', () => {
 
 test('de minimis: up to the ceiling is non-taxable, and the excess is taxable from the first centavo', () => {
   const split = (amount, used) => statutory.splitDeMinimis(version('deMinimis'), 'Rice Subsidy', amount, used);
-  assert.deepEqual([split(30000, 0).nonTaxable, split(30000, 0).taxable], [30000, 0]);
-  assert.deepEqual([split(30000.01, 0).nonTaxable, split(30000.01, 0).taxable], [30000, 0.01]);
-  assert.deepEqual([split(2000, 28000).nonTaxable, split(2000, 28000).taxable], [2000, 0], 'exactly fills the ceiling');
-  assert.deepEqual([split(2000.01, 28000).nonTaxable, split(2000.01, 28000).taxable], [2000, 0.01]);
-  assert.deepEqual([split(100, 30000).nonTaxable, split(100, 30000).taxable], [0, 100], 'the ceiling is already used');
-  assert.deepEqual([split(100, 31000).nonTaxable, split(100, 31000).taxable], [0, 100], 'used above the ceiling');
+  // Rice Subsidy from 2026: ₱2,500 a month (Annex A).
+  assert.deepEqual([split(2500, 0).nonTaxable, split(2500, 0).taxable], [2500, 0]);
+  assert.deepEqual([split(2500.01, 0).nonTaxable, split(2500.01, 0).taxable], [2500, 0.01]);
+  assert.deepEqual([split(500, 2000).nonTaxable, split(500, 2000).taxable], [500, 0], 'exactly fills the ceiling');
+  assert.deepEqual([split(500.01, 2000).nonTaxable, split(500.01, 2000).taxable], [500, 0.01]);
+  assert.deepEqual([split(100, 2500).nonTaxable, split(100, 2500).taxable], [0, 100], 'the ceiling is already used');
+  assert.deepEqual([split(100, 3000).nonTaxable, split(100, 3000).taxable], [0, 100], 'used above the ceiling');
   assert.deepEqual([split(0, 0).nonTaxable, split(0, 0).taxable], [0, 0]);
 });
 

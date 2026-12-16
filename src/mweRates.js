@@ -206,6 +206,18 @@ const day = value => {
   return Number.isNaN(time) ? 0 : time;
 };
 
+/**
+ * Region Wage on the Employee Record (14 Dec 2026): a minimum wage rate row picked beside the Office Location.
+ * Saved as "<code> · <region> · <locality> · <sector>"; the code alone finds the row again.
+ */
+export const mweRegionWageLabel = row => [row.code, row.region, row.locality, row.classification, row.sector].filter(Boolean).join(' · ');
+export const mweRegionWageCode = value => String(value || '').split(' · ')[0].trim();
+export function mweRateByCode(rows, value, date) {
+  const code = mweRegionWageCode(value);
+  const row = code && rows.find(item => item.code === code && item.status === 'Active');
+  return row ? rateInForce(row, day(date) || Date.now()) : null;
+}
+
 const rateInForce = (row, when) => {
   if (row.effectiveDate2 && Number(row.dailyRate2) > 0 && when >= day(row.effectiveDate2)) return { row, dailyRate: Number(row.dailyRate2), tranche: '2nd tranche', effectiveDate: row.effectiveDate2 };
   if (when >= day(row.effectiveDate)) return { row, dailyRate: Number(row.dailyRate), tranche: '1st tranche', effectiveDate: row.effectiveDate };

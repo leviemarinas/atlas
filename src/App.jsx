@@ -1,3 +1,4 @@
+import { asPolicyCode } from './policyCodes.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -47,7 +48,7 @@ import '@fontsource/poppins/400.css';
 import '@fontsource/poppins/500.css';
 import '@fontsource/poppins/600.css';
 import '@fontsource/poppins/700.css';
-import { EmployeeMasterfile } from './EmployeeMasterfile';
+import { EmployeeMasterfile, syncFormulaRateAudit } from './EmployeeMasterfile';
 import { ComputationalBasis } from './ComputationalBasis';
 import { ServiceConfiguration, ServicesHub } from './serviceModules';
 import { PayrollHub, SettingsHub, StatutoryTables } from './StatutoryTables';
@@ -530,15 +531,15 @@ function DerivedPolicies({ onOpenPolicies }) {
 function getEngineRows() {
   const { takeHome, retirement, finalPay } = readPolicies();
   return [
-    { id: 'engine-thp-1', category: 'Pay and Earnings', subcategory: 'Take-Home Pay', rule: 'Net pay protection', parameter: 'THP-001', enabled: takeHome.enabled, engineOwned: true, setting: takeHome.thresholdType === 'Percentage' ? `${takeHome.threshold}% minimum` : `${peso(takeHome.threshold)} minimum` },
-    { id: 'engine-thp-2', category: 'Pay and Earnings', subcategory: 'Take-Home Pay', rule: 'Maximum controllable deductions after mandatory statutory items', parameter: 'THP-002', enabled: takeHome.enabled, engineOwned: true, setting: takeHome.priorityChoice },
-    { id: 'engine-ret-1', category: 'Pay and Earnings', subcategory: 'Retirement Pay', rule: 'Statutory retirement eligibility and benefit basis', parameter: 'RET-001', enabled: retirement.enabled, engineOwned: true, setting: `Age ${retirement.minimumAge}–${retirement.compulsoryAge}` },
-    { id: 'engine-ret-2', category: 'Pay and Earnings', subcategory: 'Retirement Pay', rule: 'More beneficial statutory or company retirement plan', parameter: 'RET-002', enabled: retirement.enabled, engineOwned: true, setting: retirement.planType },
-    { id: 'engine-def-1', category: 'Loans & Deductions', subcategory: 'Deferred Deductions', rule: 'Carry-forward and staggered recovery of outstanding amounts', parameter: 'DEF-001', enabled: takeHome.carryForward, engineOwned: true, setting: takeHome.recovery.method },
-    { id: 'engine-ret-3', category: 'Pay and Earnings', subcategory: 'Retirement Pay', rule: 'Retirement salary basis and service history', parameter: 'RET-003', enabled: retirement.enabled, engineOwned: true, setting: retirement.salaryBasisSource },
-    { id: 'engine-fin-1', category: 'Pay and Earnings', subcategory: 'Final Pay', rule: 'Net final pay from enabled components, selected earnings and authorized offsets', parameter: 'FIN-001', enabled: finalPay.enabled, engineOwned: true, setting: finalPay.negativeNetPayRule },
-    { id: 'engine-fin-2', category: 'Pay and Earnings', subcategory: 'Final Pay', rule: 'Separation pay resolved from the employee reason for leaving', parameter: 'FIN-002', enabled: finalPay.enabled && finalPay.components['Separation pay'], engineOwned: true, setting: `${finalPay.separationRules.filter(rule => rule.formula !== 'Not applicable').length} of ${finalPay.separationRules.length} reasons pay separation` },
-    { id: 'engine-fin-3', category: 'Pay and Earnings', subcategory: 'Final Pay', rule: 'Final pay deduction hierarchy and statutory contribution treatment', parameter: 'FIN-003', enabled: finalPay.enabled, engineOwned: true, setting: finalPay.hierarchySource },
+    { id: 'engine-thp-1', category: 'Pay and Earnings', subcategory: 'Take-Home Pay', rule: 'Net pay protection', parameter: 'PE-THP-001', enabled: takeHome.enabled, engineOwned: true, setting: takeHome.thresholdType === 'Percentage' ? `${takeHome.threshold}% minimum` : `${peso(takeHome.threshold)} minimum` },
+    { id: 'engine-thp-2', category: 'Pay and Earnings', subcategory: 'Take-Home Pay', rule: 'Maximum controllable deductions after mandatory statutory items', parameter: 'PE-THP-002', enabled: takeHome.enabled, engineOwned: true, setting: takeHome.priorityChoice },
+    { id: 'engine-ret-1', category: 'Pay and Earnings', subcategory: 'Retirement Pay', rule: 'Statutory retirement eligibility and benefit basis', parameter: 'PE-RET-001', enabled: retirement.enabled, engineOwned: true, setting: `Age ${retirement.minimumAge}–${retirement.compulsoryAge}` },
+    { id: 'engine-ret-2', category: 'Pay and Earnings', subcategory: 'Retirement Pay', rule: 'More beneficial statutory or company retirement plan', parameter: 'PE-RET-002', enabled: retirement.enabled, engineOwned: true, setting: retirement.planType },
+    { id: 'engine-def-1', category: 'Loans & Deductions', subcategory: 'Deferred Deductions', rule: 'Carry-forward and staggered recovery of outstanding amounts', parameter: 'PE-DEF-001', enabled: takeHome.carryForward, engineOwned: true, setting: takeHome.recovery.method },
+    { id: 'engine-ret-3', category: 'Pay and Earnings', subcategory: 'Retirement Pay', rule: 'Retirement salary basis and service history', parameter: 'PE-RET-003', enabled: retirement.enabled, engineOwned: true, setting: retirement.salaryBasisSource },
+    { id: 'engine-fin-1', category: 'Pay and Earnings', subcategory: 'Final Pay', rule: 'Net final pay from enabled components, selected earnings and authorized offsets', parameter: 'PE-FIN-001', enabled: finalPay.enabled, engineOwned: true, setting: finalPay.negativeNetPayRule },
+    { id: 'engine-fin-2', category: 'Pay and Earnings', subcategory: 'Final Pay', rule: 'Separation pay resolved from the employee reason for leaving', parameter: 'PE-FIN-002', enabled: finalPay.enabled && finalPay.components['Separation pay'], engineOwned: true, setting: `${finalPay.separationRules.filter(rule => rule.formula !== 'Not applicable').length} of ${finalPay.separationRules.length} reasons pay separation` },
+    { id: 'engine-fin-3', category: 'Pay and Earnings', subcategory: 'Final Pay', rule: 'Final pay deduction hierarchy and statutory contribution treatment', parameter: 'PE-FIN-003', enabled: finalPay.enabled, engineOwned: true, setting: finalPay.hierarchySource },
   ];
 }
 
@@ -685,7 +686,7 @@ function RuleForm({ rule, onClose, onSave, onOpenPolicies }) {
   };
   const createCode = () => {
     if (!isPaAdmin) return setError('A new policy code is created by P&A.');
-    const code = codeDraft.code.trim().toUpperCase();
+    const code = asPolicyCode(codeDraft.code);
     if (!code || !codeDraft.name.trim() || !codeDraft.description.trim()) return setError('Complete the code, name, and description.');
     if (codes.some(item => item.code === code)) return setError('That policy-engine code already exists.');
     if (!codeTemplate) return setError('Choose an existing policy-engine template first.');
@@ -833,6 +834,9 @@ export function App() {
   const pathname = window.location.pathname.toLowerCase();
   const experience = pathname.startsWith('/wireframe') ? 'wireframe' : pathname.startsWith('/monochrome') ? 'monochrome' : 'original';
   useEffect(() => { document.documentElement.dataset.experience = experience; }, [experience]);
+  // 17 Dec 2026: on each screen, note the Masterfile rates a company formula has changed since (it comes into force on
+  // its Effectivity Date without anyone editing the employee), so Core › Audit Log shows them. In Atlas: a dated job.
+  useEffect(() => { try { syncFormulaRateAudit({ companyId: activeCompanyId }); } catch { /* never blocks a screen */ } }, [screen, activeCompanyId]);
   useEffect(() => { localStorage.setItem(companyRulesKey(activeCompanyId), JSON.stringify(rules)); }, [rules, activeCompanyId]);
   useEffect(() => { localStorage.setItem('atlas-company-data-v3', JSON.stringify(companyData)); }, [companyData]);
   useEffect(() => { localStorage.setItem('atlas-company-completed-v3', JSON.stringify(completed)); }, [completed]);
@@ -934,7 +938,7 @@ export function App() {
     {screen.startsWith('payroll-workspace:') && <OperationalWorkspace workspaceKey={screen.split(':')[1]} onBack={() => setScreen('payroll')} notify={notify} companyId={activeCompanyId} company={activeCompany} onOpenEmployeeMasterfile={() => setScreen('employee')} />}
   </PlatformLayout>;
   // Services Information, with the cards the host owns (Benefits, Leave, Time and Attendance, Overtime, Rounding Off), is also where Back from a service page returns to.
-  const servicesHub = <ServicesHub companyName={activeCompany.displayName || activeCompany.legalName} onOpen={(moduleKey) => setView(moduleKey === 'computations' ? 'computations' : `service:${moduleKey}`)} />;
+  const servicesHub = <ServicesHub companyName={activeCompany.displayName || activeCompany.legalName} onOpen={(moduleKey) => setView(['computations', 'policies'].includes(moduleKey) ? moduleKey : `service:${moduleKey}`)} />;
   return (
     <CompanyLayout view={view} setView={setView} onBack={() => setScreen('core')} onNavigate={navigate} company={activeCompany} companies={companyRecords} onSelectCompany={selectCompany}>
       <Toast toast={toast} onClose={() => setToast(null)} />

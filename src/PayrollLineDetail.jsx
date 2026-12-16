@@ -186,7 +186,7 @@ export function ComputationTrail({ steps = [] }) {
               {!Object.keys(step.inputs || {}).length && <span><b>inputs</b>none</span>}
             </span>
             <span className="payroll-trail-source">
-              {step.evaluated ? 'Evaluated from the Computational Basis library' : 'Resolved by lookup'} · Source: {step.source}
+              {step.evaluated ? 'Evaluated from the Computational Basis library' : step.expression ? 'Built-in payroll calculation · the formula is shown for reference only' : 'Resolved by lookup'} · Source: {step.source}
               {step.version && ` · ${step.code} version ${step.version}${step.effectiveDate ? ` effective ${formatUsDate(step.effectiveDate)}` : ''}${step.formulaOwner ? ` · ${step.formulaOwner}` : ''}`}
               {step.version && step.versionChosenOn && ` · Version chosen by ${step.versionChosenBy.toLowerCase()} ${formatUsDate(step.versionChosenOn)}`}
               {step.fallbackReason && ` · Library expression not used: ${step.fallbackReason}`}

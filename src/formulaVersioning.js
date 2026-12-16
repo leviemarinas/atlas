@@ -146,5 +146,9 @@ export function pickVersion(item, snapshots = [], run = null, fallbackDate = '')
   // first one starts, keep the live record as before so undated history is not stranded.
   const last = timeline[timeline.length - 1];
   if (last?.to && usedDate > last.to) return { item: { ...item, status: 'Inactive', endedOn: last.to }, usedDate, basis, state: 'ended' };
+  // A formula P&A made (it has an approval record) is not in force before its first version starts (17 Dec 2026).
+  // Atlas baseline formulas keep the live record, so undated history is not stranded.
+  const first = timeline[0];
+  if ((item?.approval || item?.origin === 'P&A') && first?.from && usedDate < first.from) return { item: { ...item, status: 'Inactive', notYetFrom: first.from }, usedDate, basis, state: 'not yet' };
   return { item, usedDate, basis, state: 'current' };
 }

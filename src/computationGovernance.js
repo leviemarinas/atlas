@@ -42,6 +42,7 @@ import {
   seedComputations,
 } from './computationCatalog.js';
 import { BINDABLE_MODULES } from './computationBindings.js';
+import { readLinks, writeLinks } from './formulaVariables.js';
 import { PAYROLL_RUNS_KEY } from './payrollRuns.js';
 import { seedReferences } from './referenceSources.js';
 
@@ -89,7 +90,8 @@ function writeJson(key, value) {
 }
 
 const stamp = () => new Date().toISOString();
-const today = () => new Date().toISOString().slice(0, 10);
+// The user's own calendar day (17 Dec 2026): an ISO date from UTC is still yesterday in Manila before 8 am.
+const today = () => { const at = new Date(); return `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`; };
 const displayDate = () => new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 const displayStamp = () => new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 
@@ -97,14 +99,14 @@ const normalizeCode = code => String(code || '').trim().toUpperCase();
 
 /* --------------------------------------------------- the standard library */
 
-export const FORMULA_SCOPES = Object.freeze(['Atlas standard', 'Client-specific']);
+export const FORMULA_SCOPES = Object.freeze(['Global Standard', 'Client-specific']);
 
 /**
  * Atlas standard or client-specific. A record from before the Controlled
  * Hybrid decision that a company authored itself reads as client-specific.
  */
 export function computationScope(record) {
-  return record?.scope === 'Client-specific' || record?.isBuiltIn === false ? 'Client-specific' : 'Atlas standard';
+  return record?.scope === 'Client-specific' || record?.isBuiltIn === false ? 'Client-specific' : 'Global Standard';
 }
 
 export const companyLabel = company => company?.displayName || company?.legalName || company?.companyCode || company?.companyId || '';
@@ -123,15 +125,19 @@ const clone = value => JSON.parse(JSON.stringify(value));
  * once — as a new version, with the old one kept for the payrolls that used it.
  * Parameter definitions a stored core standard lacks are filled in.
  */
+/** Atlas standards published after the first libraries were saved: BAS-005 Basic Pay Adjustment (2 Dec 2026). */
+const PUBLISHED_LATER = Object.freeze(['BAS-005']);
+const PUBLISHED_KEY = 'atlas-standard-library-published-later-v1';
+
 function upgradeStandardLibrary(list) {
   let changed = false;
   const upgraded = list.map(record => {
     const code = normalizeCode(record.code);
     const seed = coreComputations.find(([seedCode]) => seedCode === code);
     let next = record;
-    if (!next.scope) { next = { ...next, scope: computationScope(next) }; changed = true; }
+    if (!next.scope || next.scope === 'Atlas standard') { next = { ...next, scope: computationScope(next) }; changed = true; } // 17 Dec 2026: Atlas standard → Global Standard
     const legacy = LEGACY_EXPRESSIONS[code];
-    if (seed && legacy && computationScope(next) === 'Atlas standard'
+    if (seed && legacy && computationScope(next) === 'Global Standard'
       && String(next.expression || '').replace(/\s+/g, '') === legacy.replace(/\s+/g, '')) {
       const previous = { ...next, isBuiltIn: true };
       next = {
@@ -153,7 +159,16 @@ function upgradeStandardLibrary(list) {
     if (!next.parameters) { next = { ...next, parameters: {} }; changed = true; }
     return next;
   });
-  return { list: upgraded, changed };
+  // An Atlas standard published after libraries were first saved is added once, with the next free id. Only the
+  // standards listed in PUBLISHED_LATER are added, and each only once, so a standard P&A deleted never comes back.
+  const known = new Set(upgraded.map(record => normalizeCode(record.code)));
+  const published = new Set(readJson(PUBLISHED_KEY, []));
+  const added = seedComputations().filter(record => PUBLISHED_LATER.includes(record.code) && !known.has(normalizeCode(record.code)) && !published.has(record.code));
+  if (PUBLISHED_LATER.some(code => !published.has(code))) writeJson(PUBLISHED_KEY, [...new Set([...published, ...PUBLISHED_LATER])]);
+  let nextId = Math.max(0, ...upgraded.map(record => Number(record.id) || 0));
+  added.forEach(record => upgraded.push({ ...record, id: ++nextId }));
+  if (added.length) changed = true;
+  return { list: upgraded, changed, added: added.map(record => normalizeCode(record.code)) };
 }
 
 /** Both ends of an upgrade go into version history, so the old expression stays resolvable. */
@@ -163,7 +178,7 @@ function publishUpgrade(previous, next) {
     appendVersion('standard', previous, { note: 'Published version before its rate became a named parameter.', actor: 'System Standard' });
   }
   appendVersion('standard', next, {
-    note: 'Atlas standard update: the rate typed into the expression is now a named parameter with an approved range.',
+    note: 'Global Standard update: the rate typed into the expression is now a named parameter with an approved range.',
     changes: diffComputation(previous, next),
     actor: 'P&A Admin',
   });
@@ -178,8 +193,9 @@ function publishUpgrade(previous, next) {
 export function readStandardLibrary() {
   const saved = readJson(STANDARD_LIBRARY_KEY, null);
   if (Array.isArray(saved) && saved.length) {
-    const { list, changed } = upgradeStandardLibrary(saved);
+    const { list, changed, added } = upgradeStandardLibrary(saved);
     if (changed) writeJson(STANDARD_LIBRARY_KEY, list.map(asStandard));
+    if (added.length) assignNewStandards(added);
     return list.map(asStandard);
   }
   const legacy = readJson(LEGACY_KEYS.computations, null);
@@ -242,6 +258,29 @@ export function setApplicability(code, companyId, patch, actor = 'P&A Admin') {
   return applicabilityFor(key, scope, next);
 }
 
+/**
+ * The Payroll amounts tab was retired on 17 Dec 2026: a formula now says which built-in it replaces, and Company
+ * assignment gives the Effectivity Date and Employee Group. Links a company saved there are moved over once: the
+ * formula takes the amount as its "Replaces built-in computation" and the company's assignment takes the link's date.
+ * Returns how many links were moved.
+ */
+export function moveFormulaLinksToAssignments(companyId, actor = 'System') {
+  const links = readLinks(companyId).filter(row => row.status !== 'Inactive' && row.formulaCode && row.amountCode);
+  if (!links.length) return 0;
+  const library = readStandardLibrary();
+  let libraryChanged = false;
+  links.forEach(link => {
+    const record = library.find(item => normalizeCode(item.code) === normalizeCode(link.formulaCode));
+    if (!record) return;
+    if (!record.replaces) { record.replaces = link.amountCode; libraryChanged = true; }
+    const scope = applicabilityFor(record.code, companyId);
+    if (!scope.effectivityDate || (link.effectiveDate && link.effectiveDate < scope.effectivityDate)) setApplicability(record.code, companyId, { applied: true, effectivityDate: link.effectiveDate || '' }, actor);
+  });
+  if (libraryChanged) writeStandardLibrary(library);
+  writeLinks(companyId, []);
+  return links.length;
+}
+
 const BASELINE_KEY = 'atlas-computation-onboarding-baseline-v1';
 
 /** Every formula code a company's own payroll, pipeline or pay items already use. */
@@ -267,6 +306,25 @@ function codesInUse(companyId) {
  * formula P&A later withdraws is not assigned again on the next read, and an
  * explicit decision already on file is never overwritten.
  */
+/**
+ * A new Atlas standard joins the onboarding baseline: every company that already has the baseline
+ * (all the Atlas standards) is assigned it, Active, as a newly onboarded company would be.
+ */
+function assignNewStandards(codes) {
+  if (typeof localStorage === 'undefined') return;
+  const scopes = Object.keys(localStorage).filter(key => key.startsWith(`${BASELINE_KEY}:`)).map(key => key.slice(BASELINE_KEY.length + 1));
+  if (!scopes.length) return;
+  const map = readApplicability();
+  const next = { ...map };
+  codes.forEach(code => {
+    scopes.forEach(scope => {
+      if (next[code]?.[scope]) return;
+      next[code] = { ...(next[code] || {}), [scope]: { applied: true, status: 'Active', updatedBy: 'New Global Standard', updatedAt: stamp() } };
+    });
+  });
+  writeApplicability(next);
+}
+
 export function ensureOnboardingBaseline(companyId) {
   const scope = companyId || 'default';
   const key = `${BASELINE_KEY}:${scope}`;
@@ -381,6 +439,10 @@ export function readAppliedStandards(companyId) {
   ensureOnboardingBaseline(companyId);
   const applicability = readApplicability();
   const owner = companyId || 'default';
+  // The first day each formula was ever in force (its earliest published version), so a formula P&A made is never
+  // used before it existed, whatever date its company assignment gives (17 Dec 2026).
+  const firstDay = {};
+  readVersions('', true).forEach(item => { const code = normalizeCode(item.code); const from = String(item.effectiveDate || ''); if (from && (!firstDay[code] || from < firstDay[code])) firstDay[code] = from; });
   return readStandardLibrary()
     // A client-specific formula is only ever visible to the client it was built
     // for, whatever an assignment record might say.
@@ -396,6 +458,9 @@ export function readAppliedStandards(companyId) {
       status: record.status === 'Inactive' ? 'Inactive' : scope.status,
       centralStatus: record.status,
       companyStatus: scope.status,
+      // Company assignment (17 Dec 2026): from when, and for whom, the formula applies in this company.
+      assignment: { effectivityDate: scope.effectivityDate || '', employeeGroup: scope.employeeGroup || null },
+      firstEffectiveDate: [firstDay[normalizeCode(record.code)], record.effectiveDate].filter(Boolean).sort()[0] || '',
     }));
 }
 
@@ -916,7 +981,7 @@ export function newCompanyComputation({ category = 'Earnings', library = [], cat
  * A formula P&A is about to add to the central library: category-driven code,
  * Inactive until reviewed, and either an Atlas standard or built for one client.
  */
-export function newStandardComputation({ category = 'Earnings', library = [], catalogue = categoryPrefixes, scope = 'Atlas standard', ownerCompanyId = '', actor = 'P&A Admin' } = {}) {
+export function newStandardComputation({ category = 'Earnings', library = [], catalogue = categoryPrefixes, scope = 'Global Standard', ownerCompanyId = '', actor = 'P&A Admin' } = {}) {
   return {
     id: null,
     code: nextComputationCode(category, library, catalogue),

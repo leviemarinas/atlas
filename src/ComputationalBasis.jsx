@@ -57,7 +57,6 @@ import {
   historyEntry,
   payItemsUsing,
   readApplicability,
-  readAssignments,
   readCompanyRuns,
   readComputationLibrary,
   readHistory,
@@ -68,12 +67,12 @@ import {
   usageOf,
   versionIndex,
   withReferenceVersion,
-  writeAssignments,
   writeHistory,
   writeReferences,
 } from './computationGovernance';
 import { isEngineSupplied } from './computationBindings';
-import { ComputationMappingSettings } from './serviceModules';
+import { PAYROLL_AMOUNTS, PAYROLL_AMOUNT_GROUPS, amountByCode, linkableAmounts, readVariables, referenceRowsProblem, sampleValueOf, sourceLabel as sourceLabelShort } from './formulaVariables.js';
+import { ComputationMappingSettings, readServiceConfiguration } from './serviceModules';
 import { seedReferences } from './referenceSources';
 import { PolicyComputations, policyEngines } from './PolicyComputations';
 import { PAYROLL_REFERENCE_CODES, synchronizePayrollReference } from './payrollIntegration';
@@ -81,9 +80,12 @@ import { referenceRows } from './ReferenceTables';
 import { useRole } from './RoleContext';
 import { plural } from './textFormat';
 import { ImportDialog } from './ImportDialog';
+import { SearchPick } from './SearchPick.jsx';
 import { readTable, messagesByRow, downloadErrorWorkbook, downloadTemplate } from './importFlow.js';
-import { compareVersions, runTestCases, versionState, whereUsed, whereUsedCsv } from './computationInsights.js';
+import { compareVersions, versionState, whereUsed, whereUsedCsv } from './computationInsights.js';
 import { BASIS_HINT, DATE_BASES, basisOf, checkVersionDates, dayAfter, versionTimeline } from './formulaVersioning.js';
+import { localDateOf, localToday } from './formulaReplacements.js';
+import { FilterControl, applyFilters } from './CbFilter.jsx';
 
 /**
  * The library's data and evaluator live in `computationCatalog.js` so the
@@ -108,21 +110,20 @@ export function computationCategoryCatalogue() {
 
 
 
-const initialAssignments = [
-  { id: 1, type: 'Government deduction', table: 'SSS Contribution Table 2026', computationCode: 'GOV-001', status: 'Active' },
-  { id: 2, type: 'Government deduction', table: 'PhilHealth Contribution Table 2026', computationCode: 'GOV-002', status: 'Active' },
-  { id: 3, type: 'Government deduction', table: 'HDMF Contribution Table 2026', computationCode: 'GOV-003', status: 'Active' },
-  { id: 4, type: 'Tax computation', table: 'BIR Withholding Tax Table 2026', computationCode: 'TAX-002', status: 'Active' },
-  { id: 5, type: 'Take-home protection', table: 'Deduction and Loan Hierarchy', computationCode: 'THP-001', status: 'Active' },
-  { id: 6, type: 'Retirement benefit', table: 'Employee Groups', computationCode: 'RET-002', status: 'Active' },
-];
-
 const initialHistory = [
   { id: 1, item: 'BIR Withholding Tax Table 2026', type: 'Reference table', action: 'Version uploaded', version: '2026.1', user: 'P&A Admin', date: 'Aug 8, 2026 · 3:42 PM' },
   { id: 2, item: 'Minimum Take Home Pay', type: 'Computation', action: 'Formula updated', version: '1.1', user: 'Client Admin', date: 'Aug 8, 2026 · 2:17 PM' },
   { id: 3, item: 'SSS Employee Contribution', type: 'Computation', action: 'Test calculation passed', version: '1.0', user: 'P&A Admin', date: 'Aug 7, 2026 · 11:05 AM' },
   { id: 4, item: 'Locations', type: 'Reference table', action: 'Disabled for company', version: '1.0', user: 'Client Admin', date: 'Aug 6, 2026 · 4:20 PM' },
 ];
+
+/** A company's formula reference sources, as Computational Basis shows them (the Policy engines read the hierarchy from them). */
+export const readCompanyReferenceSources = companyId => readReferenceLibrary(companyId);
+
+/** Adds an entry to a company's Computational Basis change history, for changes made from Settings. */
+export function appendCompanyHistory(companyId, entry) {
+  writeHistory(companyId, [historyEntry(entry), ...readHistory(companyId, initialHistory)]);
+}
 
 function readReferenceLibrary(companyId) {
   const seeds = seedReferences();
@@ -191,13 +192,17 @@ function ReportMenu({ onCsv, onPdf }) {
   </div>;
 }
 
-function SummaryCards({ computations, references, assignments }) {
+/** Pay items of the company that carry a mapped formula (earnings, deductions, loans, bonuses and the other configurations). */
+const mappedPayItems = companyId => ['earnings', 'deductions', 'loans', 'bonuses', 'allowances', 'overtime', 'leaveBenefits', 'governmentLoans']
+  .reduce((total, key) => total + readServiceConfiguration(key, companyId).filter(item => String(item.computationCode || '').trim()).length, 0);
+
+function SummaryCards({ computations, companyId }) {
   const active = computations.filter(item => item.status === 'Active').length;
   return <section className="basis-summary" aria-label="Computational Basis summary">
     <div><Function weight="duotone" /><span><strong>{computations.length}</strong><small>formulas assigned by P&amp;A</small></span></div>
-    <div><Table weight="duotone" /><span><strong>{references.length}</strong><small>formula reference sources</small></span></div>
+    <div><Table weight="duotone" /><span><strong>{mappedPayItems(companyId)}</strong><small>pay items with a mapped formula</small></span></div>
     <div><Check weight="bold" /><span><strong>{active}</strong><small>active computations</small></span></div>
-    <div><ClockCounterClockwise weight="duotone" /><span><strong>{assignments.length}</strong><small>pipeline assignments</small></span></div>
+    <div><ClockCounterClockwise weight="duotone" /><span><strong>{policyEngines.length}</strong><small>policy engines</small></span></div>
   </section>;
 }
 
@@ -214,7 +219,7 @@ function MapFieldRow({ code, kind, source, sample, problem = '', detail = '' }) 
   const origin = fieldOrigin(code) || {};
   return <tr className={problem ? 'mapping-problem' : ''}>
     <td><code>{`{{${code}}}`}</code></td>
-    <td><span className={`mapping-kind ${kind === 'Computation' ? 'computation' : 'field'}`}>{kind === 'Computation' ? <><Function weight="duotone" /> Computation</> : 'Approved field'}</span></td>
+    <td><span className={`mapping-kind ${kind === 'Computation' ? 'computation' : 'field'}`}>{kind === 'Computation' ? <><Function weight="duotone" /> Computation</> : kind}</span></td>
     <td>{source}{detail && <small className="block-caption">{detail}</small>}</td>
     <td><span className="mapping-owner">{origin.owner || '—'}</span></td>
     <td>{origin.dataType || '—'}</td>
@@ -288,9 +293,9 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
   // A new version of an existing formula starts after the version it replaces — today, or the day after that
   // version starts when it is dated later — and is open-ended until the maker gives it an end date.
   const [draft, setDraft] = useState(() => {
-    const base = { scope: 'Atlas standard', ownerCompanyId: '', parameters: {}, ...record };
+    const base = { scope: 'Global Standard', ownerCompanyId: '', parameters: {}, ...record };
     if (record.isNew === true) return base;
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localToday();
     return { ...base, effectiveDate: [today, dayAfter(record.effectiveDate)].filter(Boolean).sort().pop(), effectiveTo: '' };
   });
   const [tab, setTab] = useState('formula');
@@ -301,7 +306,17 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
   const referenceable = library.filter(item => item.status === 'Active' && item.code !== draft.code
     && (computationScope(item) !== 'Client-specific' || (draft.scope === 'Client-specific' && item.ownerCompanyId === draft.ownerCompanyId)));
   const [referenceCode, setReferenceCode] = useState(referenceable[0]?.code || '');
-  const [testValues, setTestValues] = useState(() => Object.fromEntries(fields.map(([code, , sample]) => [code, sample])));
+  // 17 Dec 2026 (P&A): the amounts Atlas works out itself are listed by name, so a formula can use Annual rate, Overtime
+  // pay or Withholding tax with nothing to set up. Each is the field Atlas supplies, or else its published formula.
+  const builtInPicks = PAYROLL_AMOUNTS.map(amount => {
+    const field = Object.values(fieldMap).find(item => item.name.toLowerCase() === amount.name.toLowerCase()) || (amount.code === 'RTE-002' ? fieldMap.monthly_basic : null);
+    const token = field?.code || (library.some(item => item.code === amount.code && item.status === 'Active') && amount.code !== draft.code ? amount.code : '');
+    return token ? { value: token, label: `${amount.name} (built-in ${amount.code})`, group: 'Built-in computations' } : null;
+  }).filter(Boolean);
+  // P&A's own variables (Standard Computation Library › Variables, 16 Dec 2026) can be inserted like the payroll fields.
+  const [customVariables] = useState(() => readVariables().filter(item => !item.builtIn && item.status !== 'Inactive'));
+  const variableName = code => fieldMap[code]?.label || customVariables.find(item => item.code === code)?.name || code;
+  const [testValues, setTestValues] = useState(() => ({ ...Object.fromEntries(fields.map(([code, , sample]) => [code, sample])), ...Object.fromEntries(customVariables.map(item => [item.code, sampleValueOf(item)])) }));
   const [testResult, setTestResult] = useState(null);
   const [expected, setExpected] = useState('');
   const [error, setError] = useState('');
@@ -310,20 +325,9 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
   const [changeNote, setChangeNote] = useState(isCreating ? 'Formula added to the central library.' : guard?.versionNotice ? '' : 'Formula updated in the central library.');
   const [changeSource, setChangeSource] = useState('Screen');
   const [approvalRef, setApprovalRef] = useState('');
-  const [caseName, setCaseName] = useState('');
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = localToday();
   // Effective from / to: the new version may not overlap an existing one, and the maker is told what the dates will do.
   const dateCheck = checkVersionDates({ from: draft.effectiveDate, to: draft.effectiveTo, previous: isCreating ? null : record, timeline: isCreating ? [] : versionTimeline(record, versions, todayIso), today: todayIso });
-  const testCases = draft.testCases || [];
-  const caseResults = runTestCases(draft.expression, testCases, (expression, inputs) => evaluateExpression(expression, inputs, { library }));
-  const addTestCase = () => {
-    if (expected === '') { setError('Give the expected result before saving this as a test case.'); return; }
-    const inputs = Object.fromEntries(resolvedFields(draft.expression, library).map(code => [code, Number(testValues[code]) || 0]));
-    setDraft(previous => ({ ...previous, testCases: [...(previous.testCases || []), { id: `tc-${Date.now()}`, name: caseName.trim() || `Case ${(previous.testCases || []).length + 1}`, inputs, expected: Number(expected), addedBy: actor, addedAt: new Date().toISOString() }] }));
-    setCaseName('');
-    setError('');
-  };
-  const removeTestCase = id => setDraft(previous => ({ ...previous, testCases: (previous.testCases || []).filter(item => item.id !== id || item.lockedIn) }));
   /**
    * Editing the expression retires the test evidence recorded against the old
    * one. A version must not publish carrying proof that a different formula
@@ -348,9 +352,11 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
     code: isCreating ? nextComputationCode(category, library, categories) : previous.code,
   }));
 
+  // A name no variable has yet is tested with the value typed for it (0 until then); saving adds it to Variables.
+  const withNewNames = () => { let tokens = []; try { tokens = resolvedFields(draft.expression, library); } catch { tokens = usedFields(draft.expression); } return { ...Object.fromEntries(tokens.map(code => [code, 0])), ...testValues }; };
   const runTest = () => {
     try {
-      const value = evaluateExpression(draft.expression, testValues, { library });
+      const value = evaluateExpression(draft.expression, withNewNames(), { library });
       const inputs = Object.fromEntries(resolvedFields(draft.expression, library).map(code => [code, Number(testValues[code]) || 0]));
       const target = expected === '' ? null : Number(expected);
       const passed = target === null || Math.abs(target - value) < 0.005;
@@ -378,9 +384,6 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
     if (guard && !guard.canEdit) { setError(guard.editReason); return; }
     if (dateCheck.errors.length) { setError(dateCheck.errors[0]); setTab('change'); return; }
     if (guard?.versionNotice && !changeNote.trim()) { setError('Give the reason for this new version under Change details — a posted payroll used this formula, so the change has to be explained.'); setTab('change'); return; }
-    if (guard?.versionNotice && !approvalRef.trim()) { setError('Give the approval reference for this change under Change details — a posted payroll used this formula.'); setTab('change'); return; }
-    const failing = caseResults.filter(item => !item.passed);
-    if (failing.length) { setError(`${failing.map(item => item.name).join(', ')} ${failing.length === 1 ? 'no longer passes' : 'no longer pass'}. Every test case must pass before the version is saved.`); setTab('test'); return; }
     if (!String(draft.name || '').trim()) { setError('Give the formula a name. A description is optional but recommended.'); setTab('formula'); return; }
     if (draft.scope === 'Client-specific' && !draft.ownerCompanyId) { setError('Choose the client this formula is built for.'); setTab('formula'); return; }
     const problems = referenceProblems(draft.expression, library, draft.code);
@@ -389,9 +392,9 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
     // takes its definition with it.
     const parameters = normalizeParameters(draft.expression, draft.parameters);
     const parameterIssues = parameterDefinitionProblems(parameters);
-    if (parameterIssues.length) { setError(parameterIssues[0]); setTab('parameters'); return; }
+    if (parameterIssues.length) { setError(parameterIssues[0]); setTab('formula'); return; }
     try {
-      evaluateExpression(draft.expression, testValues, { library });
+      evaluateExpression(draft.expression, withNewNames(), { library });
       onSave({ ...draft, name: draft.name.trim(), description: String(draft.description || '').trim(), parameters, changeNote, changeSource, approvalRef: approvalRef.trim() });
     } catch (saveError) { setError(saveError.message); setTab('formula'); }
   };
@@ -416,8 +419,6 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
     <form onSubmit={submit}>
       <div className="basis-editor-tabs">
         <button type="button" className={tab === 'formula' ? 'active' : ''} onClick={() => setTab('formula')}>Formula setup</button>
-        <button type="button" className={tab === 'parameters' ? 'active' : ''} onClick={() => setTab('parameters')}>Parameters</button>
-        <button type="button" className={tab === 'test' ? 'active' : ''} onClick={() => setTab('test')}>Test calculation</button>
         <button type="button" className={tab === 'change' ? 'active' : ''} onClick={() => setTab('change')}>Change details</button>
       </div>
       <div className="basis-editor-body">
@@ -443,7 +444,7 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
                 {FORMULA_SCOPES.map(scope => <option key={scope}>{scope}</option>)}
               </select>
               <small className="field-hint">{isCreating
-                ? 'An Atlas standard can be assigned to any company. A client-specific formula is built by P&A for one client and is only ever assigned to that client.'
+                ? 'A Global Standard formula can be assigned to any company. A client-specific formula is built by P&A for one client and is only ever assigned to that client.'
                 : 'Fixed once the formula is saved.'}</small>
             </label>
             {draft.scope === 'Client-specific' && <label>Client
@@ -458,26 +459,37 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
                   <small className="field-hint">A new computation stays Inactive while it is built and reviewed. Activate it from the list when it is ready to compute.</small>
                 </label>
               : <label>Status<select value={draft.status} onChange={event => setDraft({ ...draft, status: event.target.value })}><option>Active</option><option>Inactive</option></select></label>}
+            <label><span className="label-caption">Replaces built-in computation <span className="optional-tag">Optional</span></span>
+              <select value={draft.replaces || ''} onChange={event => setDraft({ ...draft, replaces: event.target.value })}>
+                <option value="">None — used on pay items or in other formulas</option>
+                {PAYROLL_AMOUNT_GROUPS.map(group => { const items = linkableAmounts().filter(item => item.group === group); return items.length ? <optgroup key={group} label={group}>{items.map(item => <option key={item.code} value={item.code}>{item.name}</option>)}</optgroup> : null; })}
+              </select>
+              <small className="field-hint">{draft.replaces
+                ? `Built-in: ${amountByCode(draft.replaces)?.builtIn || ''} From the Effectivity Date in Company assignment, payroll and the Employee Masterfile use this formula instead, for the Employee Group assigned.`
+                : 'Pick the built-in this formula takes over, for example Annual rate. It applies from the Effectivity Date set in Company assignment.'}</small>
+            </label>
             <label className="wide"><span className="label-caption">Description <span className="optional-tag">Optional</span></span>
               <textarea value={draft.description} onChange={event => setDraft({ ...draft, description: event.target.value })} placeholder="Recommended — explain what this formula includes and excludes." />
             </label>
           </div>
           <section className="formula-builder">
-            <div className="formula-builder-heading"><div><h3>Expression builder</h3><p>Build the calculation from approved payroll fields, published formulas and operators. Keep a rate or amount a client may change out of the expression as a number — insert it as a field and give it a range on the Parameters tab.</p></div><span className="version-chip">{isCreating ? draft.scope : `Version ${draft.version}`}</span></div>
+            <div className="formula-builder-heading"><div><h3>Expression builder</h3><p>Build the calculation from approved payroll fields, published formulas and operators. Keep a rate or amount a client may change out of the expression as a number — insert it as a field and give it a range under Parameters below.</p></div><span className="version-chip">{isCreating ? draft.scope : `Version ${draft.version}`}</span></div>
             <textarea className="formula-expression" value={draft.expression} onChange={event => changeExpression(event.target.value)} aria-label="Formula expression" required />
             <div className="formula-insert-row">
-              <select value={fieldCode} onChange={event => setFieldCode(event.target.value)}>{fields.map(([code, label]) => <option value={code} key={code}>{label}</option>)}</select>
+              <SearchPick label="Field or variable" placeholder="Search a field or variable" value={fieldCode} onChange={setFieldCode}
+                options={[...builtInPicks, ...fields.filter(([code]) => !builtInPicks.some(pick => pick.value === code)).map(([code, label]) => ({ value: code, label, group: 'Supplied by Atlas' })), ...customVariables.map(item => ({ value: item.code, label: `${item.name} (${sourceLabelShort(item.sourceKind)})`, group: 'Variables added by P&A' }))]} />
               <button type="button" className="button secondary" onClick={() => append(`{{${fieldCode}}}`)}><Plus /> Insert field</button>
-              <div className="operator-palette" aria-label="Available operators">{['+', '−', '×', '÷', '(', ')', 'MIN(', 'MAX('].map(operator => <button type="button" key={operator} onClick={() => append(operator.replace('−', '-').replace('×', '*').replace('÷', '/'))}>{operator}</button>)}</div>
+              <div className="operator-palette" aria-label="Available operators">{[['+', 'Add'], ['−', 'Subtract'], ['×', 'Multiply'], ['÷', 'Divide'], ['^', 'Exponent (power): 2 ^ 3 = 8'], ['(', 'Open parenthesis'], [')', 'Close parenthesis'], ['MIN(', 'The smaller of two values'], ['MAX(', 'The larger of two values']].map(([operator, hint]) => <button type="button" key={operator} title={hint} aria-label={hint} onClick={() => append(operator.replace('−', '-').replace('×', '*').replace('÷', '/'))}>{operator === '^' ? <>x<sup>y</sup></> : operator}</button>)}</div>
             </div>
             <div className="formula-insert-row formula-reference-row">
-              <select value={referenceCode} onChange={event => setReferenceCode(event.target.value)} aria-label="Published computation" disabled={!referenceable.length}>{referenceable.map(item => <option value={item.code} key={item.code}>{item.code} · {item.name}</option>)}</select>
+              <SearchPick label="Published computation" placeholder="Search a formula code or name" value={referenceCode} onChange={setReferenceCode} disabled={!referenceable.length}
+                options={referenceable.map(item => ({ value: item.code, label: `${item.code} · ${item.name}`, group: item.category }))} />
               <button type="button" className="button secondary" onClick={() => append(`{{${referenceCode}}}`)} disabled={!referenceCode}><Function /> Insert computation</button>
               <p className="formula-insert-hint">Build on a published formula instead of repeating its arithmetic. Its own inputs are collected for you.</p>
             </div>
             <div className="mapping-table-wrap">
               <table className="mapping-table map-field-table"><thead><tr><th>Mapped field</th><th>Kind</th><th>Atlas source</th><th>Owner / source module</th><th>Data type</th><th>Unit</th><th>Timing</th><th>If the value is missing</th><th>Sample value</th></tr></thead><tbody>
-                {mapped.map(code => <MapFieldRow key={code} code={code} kind="Approved field" source={fieldMap[code]?.label || 'Unrecognized field'} sample={fieldMap[code]?.sample?.toLocaleString?.() ?? '—'} />)}
+                {mapped.map(code => { const own = !fieldMap[code] && customVariables.find(item => item.code === code); return <MapFieldRow key={code} code={code} kind={fieldMap[code] ? 'Approved field' : own ? 'Variable' : 'New variable'} source={fieldMap[code]?.label || (own ? `${own.name} · ${sourceLabelShort(own.sourceKind)}` : 'Not defined yet: saving adds it to Variables as a Fixed value to set')} sample={fieldMap[code]?.sample?.toLocaleString?.() ?? (own ? String(sampleValueOf(own)) : '—')} />; })}
                 {dependencies.map(dependency => <MapFieldRow
                   key={dependency.code}
                   code={dependency.code}
@@ -491,35 +503,22 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
               </tbody></table>
             </div>
           </section>
-        </>}
-        {tab === 'test' && <div className="test-workspace">
-          <div className="test-copy"><Flask weight="duotone" /><div><h3>Test calculation</h3><p>Run the draft formula with controlled values. The inputs, the expected amount and the result are stored with the version this save publishes, so the evidence stays with the record.</p></div></div>
-          {Boolean(dependencies.length) && <p className="test-reference-note"><Function weight="duotone" /> This formula builds on {dependencies.map(item => item.code).join(', ')}. The inputs below cover the whole chain.</p>}
-          <div className="test-input-grid">{testable.map(code => <label key={code}>{fieldMap[code]?.label || code}<input type="number" step="any" value={testValues[code] ?? 0} onChange={event => setTestValues({ ...testValues, [code]: event.target.value })} /></label>)}</div>
-          <div className="test-expectation"><label><span className="label-caption">Expected result <span className="optional-tag">Optional</span></span><input type="number" step="any" value={expected} onChange={event => setExpected(event.target.value)} placeholder="e.g. 2000" /></label><small>Give an expected amount and the stored evidence records Passed or Failed against it rather than only the figure Atlas produced.</small></div>
-          <div className="test-result-row">
-            <button type="button" className="button primary" onClick={runTest}><Flask /> Run test</button>
-            {testResult && !staleResult && <div className={`test-result ${testResult.result === 'Passed' ? 'passed' : 'failed'}`}>{testResult.result === 'Passed' ? <Check weight="bold" /> : <Warning weight="bold" />}<span><small>{testResult.result === 'Passed' ? 'Formula passed' : 'Formula did not match the expected amount'}</small><strong>₱ {testResult.actual.toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong></span></div>}
+          <div className="formula-setup-parameters">
+            <ParameterDefinitions expression={draft.expression} parameters={draft.parameters} onChange={parameters => setDraft(previous => ({ ...previous, parameters }))} />
           </div>
-          {staleResult && <p className="test-evidence-empty">The expression changed after this test ran. Run it again so the version you publish carries evidence for the formula it actually contains.</p>}
-          {testResult && !staleResult && <TestEvidence evidence={testResult} />}
-          <section className="test-cases">
-            <header><h4>Test cases</h4><span>{testCases.length ? `${caseResults.filter(item => item.passed).length} of ${testCases.length} passing` : 'None yet'}</span></header>
-            <p className="field-hint">Keep the inputs above with their expected result as a test case. Every case is run again on each change and must pass to save; a case is locked once the version it was saved with is approved.</p>
-            <div className="test-case-add"><input value={caseName} onChange={event => setCaseName(event.target.value)} placeholder="Case name, e.g. Mid-month hire" aria-label="Test case name" /><button type="button" className="button secondary" onClick={addTestCase}><Plus /> Save inputs as a test case</button></div>
-            {testCases.length > 0 && <table className="config-table test-case-table"><thead><tr><th>Case</th><th>Inputs</th><th>Expected</th><th>Actual</th><th>Result</th><th /></tr></thead><tbody>
-              {caseResults.map(item => <tr key={item.id}>
-                <td><strong>{item.name}</strong>{item.lockedIn && <small className="block-caption"><Lock weight="duotone" /> Locked in v{item.lockedIn}</small>}</td>
-                <td><small>{Object.entries(item.inputs).map(([code, value]) => `${fieldMap[code]?.label || code}: ${Number(value).toLocaleString()}`).join(' · ')}</small></td>
-                <td>₱{Number(item.expected).toLocaleString(undefined, { maximumFractionDigits: 2 })}</td>
-                <td>{item.actual === null ? item.error : `₱${Number(item.actual).toLocaleString(undefined, { maximumFractionDigits: 2 })}`}</td>
-                <td><span className={`status-pill ${item.passed ? 'active' : 'inactive'}`}>{item.passed ? 'Passed' : 'Failed'}</span></td>
-                <td>{item.lockedIn ? <Lock weight="duotone" /> : <button type="button" className="text-danger" onClick={() => removeTestCase(item.id)}>Remove</button>}</td>
-              </tr>)}
-            </tbody></table>}
-          </section>
-        </div>}
-        {tab === 'parameters' && <ParameterDefinitions expression={draft.expression} parameters={draft.parameters} onChange={parameters => setDraft(previous => ({ ...previous, parameters }))} />}
+          <div className="test-workspace formula-setup-test">
+            <div className="test-copy"><Flask weight="duotone" /><div><h3>Test calculation</h3><p>Run the draft formula with controlled values. The inputs, the expected amount and the result are stored with the version this save publishes, so the evidence stays with the record.</p></div></div>
+            {Boolean(dependencies.length) && <p className="test-reference-note"><Function weight="duotone" /> This formula builds on {dependencies.map(item => item.code).join(', ')}. The inputs below cover the whole chain.</p>}
+            <div className="test-input-grid">{testable.map(code => <label key={code}>{variableName(code)}<input type="number" step="any" value={testValues[code] ?? 0} onChange={event => setTestValues({ ...testValues, [code]: event.target.value })} /></label>)}</div>
+            <div className="test-expectation"><label><span className="label-caption">Expected result <span className="optional-tag">Optional</span></span><input type="number" step="any" value={expected} onChange={event => setExpected(event.target.value)} placeholder="e.g. 2000" /></label><small>Give an expected amount and the stored evidence records Passed or Failed against it rather than only the figure Atlas produced.</small></div>
+            <div className="test-result-row">
+              <button type="button" className="button primary" onClick={runTest}><Flask /> Run test</button>
+              {testResult && !staleResult && <div className={`test-result ${testResult.result === 'Passed' ? 'passed' : 'failed'}`}>{testResult.result === 'Passed' ? <Check weight="bold" /> : <Warning weight="bold" />}<span><small>{testResult.result === 'Passed' ? 'Formula passed' : 'Formula did not match the expected amount'}</small><strong>₱ {testResult.actual.toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong></span></div>}
+            </div>
+            {staleResult && <p className="test-evidence-empty">The expression changed after this test ran. Run it again so the version you publish carries evidence for the formula it actually contains.</p>}
+            {testResult && !staleResult && <TestEvidence evidence={testResult} />}
+          </div>
+        </>}
         {tab === 'change' && <div className="change-workspace">
           <h3>Change details</h3><p>Saving creates a new controlled version and records the change — with its before and after values — in history.</p>
           <div className="basis-form-grid">
@@ -532,7 +531,7 @@ export function FormulaEditor({ record, library = [], categories = categoryPrefi
           <label>Change note<textarea value={changeNote} onChange={event => setChangeNote(event.target.value)} required /></label>
           <div className="basis-form-grid">
             <label>Change source<select value={changeSource} onChange={event => setChangeSource(event.target.value)}><option>Screen</option><option>Upload</option><option>API</option></select><small className="field-hint">Recorded with the version so the history shows how the change arrived.</small></label>
-            <label><span className="label-caption">Approval reference {guard?.versionNotice ? <span className="required">*</span> : <span className="optional-tag">Optional</span>}</span><input value={approvalRef} onChange={event => setApprovalRef(event.target.value)} placeholder="e.g. CR-2026-014 or the approval email subject" /></label>
+            <label><span className="label-caption">Change reference <span className="optional-tag">Optional</span></span><input value={approvalRef} onChange={event => setApprovalRef(event.target.value)} placeholder="e.g. CR-2026-014 or the request email subject" /></label>
           </div>
           {Boolean(pendingChanges.length) && <div className="change-diff">
             <h4>What this save changes</h4>
@@ -623,7 +622,7 @@ function ComputationDrawer({ record, library = [], versions = [], usage = null, 
           <div><strong>Effective from</strong><span>{record.effectiveDate}</span></div>
           <div><strong>Effective to</strong><span>{record.effectiveTo || 'No end date'}</span></div>
           <div><strong>Version chosen by</strong><span>{basisOf(record)}</span></div>
-          <div><strong>Last approved</strong><span>{record.approval?.by ? `${String(record.approval.by).replace(/\s*\(.*\)\s*$/, '')} · ${String(record.approval.at || '').slice(0, 10)}` : 'Atlas baseline'}</span></div>
+          <div><strong>Last changed</strong><span>{record.approval?.by ? `${String(record.approval.by).replace(/\s*\(.*\)\s*$/, '')} · ${localDateOf(record.approval.at)}` : 'Atlas baseline'}</span></div>
           <div><strong>Updated by</strong><span>{record.updatedBy}</span></div>
         </div></section>
         <section><h3>Description</h3><p className="drawer-paragraph">{record.description || 'No description was recorded. A description is optional but recommended for explaining inclusions and exclusions.'}</p></section>
@@ -654,7 +653,6 @@ function ComputationDrawer({ record, library = [], versions = [], usage = null, 
             <small>{version.note || 'No change note recorded.'} · {version.publishedBy} · {new Date(version.publishedAt).toLocaleString()} · Source: {version.source || 'Screen'}{version.approvalRef ? ` · Approval ${version.approvalRef}` : ''}</small>
             {Boolean(version.changes?.length) && <ul className="version-change-list">{version.changes.map(change => <li key={change.field}><b>{change.field}</b> <code className="diff-before">{String(change.from) || '—'}</code> → <code className="diff-after">{String(change.to) || '—'}</code></li>)}</ul>}
             <TestEvidence evidence={version.test} compact />
-            {Boolean(version.testCases?.length) && <small className="block-caption"><Lock weight="duotone" /> {version.testCases.length} locked test {version.testCases.length === 1 ? 'case' : 'cases'}: {version.testCases.map(item => item.name).join(', ')}</small>}
           </article>)}</div>
             : <p className="drawer-paragraph">No version has been published from this workspace yet. The current definition is version {record.version}.</p>}
         </section>
@@ -685,49 +683,9 @@ function ComputationDrawer({ record, library = [], versions = [], usage = null, 
 export function ScopeChip({ record }) {
   const scope = computationScope(record);
   const clientSpecific = scope === 'Client-specific';
-  return <span className={`computation-source ${clientSpecific ? 'client-specific' : 'built-in'}`} title={clientSpecific ? 'Built by P&A for one client, and assigned only to that client' : 'Atlas standard — defined once, centrally'}><Function weight="duotone" />{scope}</span>;
+  return <span className={`computation-source ${clientSpecific ? 'client-specific' : 'built-in'}`} title={clientSpecific ? 'Built by P&A for one client, and assigned only to that client' : 'Global Standard — defined once, centrally'}><Function weight="duotone" />{scope}</span>;
 }
 
-/**
- * The computations the payroll pipeline runs that own no configuration record.
- *
- * Earnings, deductions, bonuses, allowances and loans each have a Services
- * Information configuration, and that configuration is where their formula and
- * their applicability are now set. These four do not: statutory contributions
- * and withholding tax are computed from the effective statutory tables,
- * take-home protection comes from the Take-Home Pay policy, and the retirement
- * benefit from the Retirement engine. They still need somewhere to say which
- * published formula applies — and this is it.
- */
-const PIPELINE_ASSIGNMENT_TYPES = ['Government deduction', 'Tax computation', 'Take-home protection', 'Retirement benefit'];
-
-const ASSIGNMENT_DEFAULTS = { type: 'Government deduction', computationCode: 'GOV-001', status: 'Active' };
-
-function AssignmentModal({ record, computations, references, onClose, onSave }) {
-  const enabledReferences = references.filter(item => item.enabled);
-  const [draft, setDraft] = useState(record || { ...ASSIGNMENT_DEFAULTS, table: enabledReferences[0]?.name, effectiveDate: new Date().toISOString().slice(0, 10) });
-  const update = (key, value) => setDraft(previous => ({ ...previous, [key]: value }));
-  return <Modal title={record ? 'Edit pipeline assignment' : 'Add pipeline assignment'} onClose={onClose} className="assignment-modal">
-    <form onSubmit={event => { event.preventDefault(); onSave(draft); }}>
-      <div className="modal-body basis-form-grid">
-        <label>Assignment type<select value={draft.type} onChange={event => update('type', event.target.value)}>{PIPELINE_ASSIGNMENT_TYPES.map(type => <option key={type}>{type}</option>)}</select></label>
-        <label>Reference table<select value={draft.table} onChange={event => update('table', event.target.value)}>{enabledReferences.map(item => <option key={item.id}>{item.name}</option>)}</select></label>
-        <label className="wide">Basis of computation<select value={draft.computationCode} onChange={event => update('computationCode', event.target.value)}>{computations.filter(item => item.status === 'Active').map(item => <option value={item.code} key={item.code}>{item.code} · {item.name}</option>)}</select></label>
-        {/* An assignment is effective-dated: payroll resolves the assignment in
-            force on the payout date, so a change mid-year does not restate the
-            cutoffs that ran before it. */}
-        <label>Effective date<input type="date" value={draft.effectiveDate || ''} onChange={event => update('effectiveDate', event.target.value)} required /></label>
-        <label>Status<select value={draft.status} onChange={event => update('status', event.target.value)}><option>Active</option><option>Inactive</option></select></label>
-        <p className="field-hint wide">
-          These computations apply to every employee the run includes — the transaction decides who is paid, and the
-          statutory tables and policies decide the amounts. Employee group and frequency are set on the Services
-          Information configuration for everything that has one.
-        </p>
-      </div>
-      <div className="modal-actions sticky-actions"><button type="button" className="button secondary" onClick={onClose}>Cancel</button><button className="button primary">Save assignment</button></div>
-    </form>
-  </Modal>;
-}
 
 /** The published versions of one formula reference source, newest effective last. */
 function ReferenceVersions({ reference, onClose }) {
@@ -803,24 +761,20 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
   // the values each one lets the client change, and the sources those values
   // come from. Nothing here authors or edits formula logic.
   const [libraryVersion, setLibraryVersion] = useState(0);
-  const [assignments, setAssignments] = useState(() => readAssignments(companyId, initialAssignments));
   const [references, setReferences] = useState(() => readReferenceLibrary(companyId));
   const [history, setHistory] = useState(() => readHistory(companyId, initialHistory));
   const [tab, setTab] = useState(initialTab);
   const [query, setQuery] = useState('');
-  const [category, setCategory] = useState('All categories');
-  const [status, setStatus] = useState('All statuses');
-  const [source, setSource] = useState('All scopes');
+  // Filter (17 Dec 2026): the Filter Table of Earning Configuration instead of three dropdowns.
+  const [computationFilters, setComputationFilters] = useState({});
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState(() => new Set());
   const [viewing, setViewing] = useState(null);
-  const [assignmentEditing, setAssignmentEditing] = useState(undefined);
   const [referenceEditing, setReferenceEditing] = useState(null);
   const [referenceHistory, setReferenceHistory] = useState(null);
   const [uploadTarget, setUploadTarget] = useState(null);
   const pageSize = 10;
 
-  useEffect(() => { writeAssignments(companyId, assignments); }, [companyId, assignments]);
   useEffect(() => { writeReferences(companyId, references); }, [companyId, references]);
   useEffect(() => { writeHistory(companyId, history); }, [companyId, history]);
 
@@ -833,23 +787,25 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
   const guardFor = record => computationGuards(record, {
     companyId,
     isPaAdmin,
-    assignments,
     usage: usageOf(record.code, usage),
     versions: versions[String(record.code).toUpperCase()] || [],
   });
 
   const addHistory = entry => setHistory(previous => [historyEntry({ user: actor, ...entry }), ...previous]);
 
-  const filteredComputations = useMemo(() => computations.filter(item => {
-    const matchQuery = `${item.code} ${item.name} ${item.description || ''}`.toLowerCase().includes(query.toLowerCase());
-    const matchCategory = category === 'All categories' || item.category === category;
-    const matchStatus = status === 'All statuses' || item.status === status;
-    const matchSource = source === 'All scopes' || computationScope(item) === source;
-    return matchQuery && matchCategory && matchStatus && matchSource;
-  }), [computations, query, category, status, source]);
+  const computationCriteria = [
+    { key: 'code', label: 'Code', kind: 'text', get: item => item.code },
+    { key: 'category', label: 'Category', kind: 'list', options: [...new Set(computations.map(item => item.category))] },
+    { key: 'scope', label: 'Scope', kind: 'list', options: [...FORMULA_SCOPES], get: item => computationScope(item) },
+    { key: 'status', label: 'Status', kind: 'list', options: ['Active', 'Inactive'] },
+    { key: 'replaces', label: 'Replaces built-in', kind: 'list', options: ['None', ...linkableAmounts().map(item => item.name)], get: item => (item.replaces ? amountByCode(item.replaces)?.name || item.replaces : 'None') },
+  ];
+  const filteredComputations = useMemo(() => applyFilters(computations.filter(item => `${item.code} ${item.name} ${item.description || ''}`.toLowerCase().includes(query.toLowerCase())), computationCriteria, computationFilters),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [computations, query, computationFilters]);
   const pages = Math.max(1, Math.ceil(filteredComputations.length / pageSize));
   const visibleComputations = filteredComputations.slice((page - 1) * pageSize, page * pageSize);
-  useEffect(() => { setPage(1); }, [query, category, status, source, tab]);
+  useEffect(() => { setPage(1); }, [query, computationFilters, tab]);
 
   /* --------------------------------------------------------- bulk selection */
 
@@ -922,17 +878,6 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
     });
   };
 
-  const saveAssignment = draft => {
-    // Which formula a statutory, tax or retirement computation applies is part
-    // of the logic, so pipeline assignments are P&A's.
-    if (!isPaAdmin) { notify({ type: 'error', message: 'Pipeline assignments are set by P&A.' }); return; }
-    if (draft.id) setAssignments(previous => previous.map(item => item.id === draft.id ? draft : item));
-    else setAssignments(previous => [{ ...draft, id: Math.max(0, ...previous.map(item => item.id)) + 1 }, ...previous]);
-    addHistory({ item: `${draft.type} · ${draft.computationCode}`, type: 'Assignment', action: `${draft.id ? 'Assignment updated' : 'Assignment created'} · effective ${draft.effectiveDate}`, version: '—' });
-    setAssignmentEditing(undefined);
-    notify({ type: 'success', message: `Computation assignment ${draft.id ? 'updated' : 'added'}, effective ${draft.effectiveDate}.` });
-  };
-
   /* ------------------------------------------------------ reference sources */
 
   /**
@@ -941,6 +886,9 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
    * earlier cutoff ran.
    */
   const saveReference = draft => {
+    // 17 Dec 2026: only one row may be in force for a name or an amount — no repeated rows, no overlapping ranges.
+    const rowsProblem = referenceRowsProblem(draft.entries || []);
+    if (rowsProblem) { notify({ type: 'error', message: `${draft.name || draft.code}: ${rowsProblem}` }); return false; }
     const version = (Number.parseFloat(draft.version) + 0.1).toFixed(1);
     const current = references.find(item => item.id === draft.id) || draft;
     const saved = withReferenceVersion(current, { entries: draft.entries, effectiveDate: draft.effectiveDate, version, note: 'Entries edited in Computational Basis', actor });
@@ -985,6 +933,8 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
         !item.value && { row: index + 2, field: 'Value', value: item.key, reason: 'Value is required.' },
       ].filter(Boolean));
       if (rowErrors.length) return reject(rowErrors);
+      const rowsProblem = referenceRowsProblem(entries);
+      if (rowsProblem) return reject([rowsProblem], rowsProblem);
       // A client may publish new values, not new rows: the upload has to name
       // exactly the rows the source already has.
       if (!isPaAdmin) {
@@ -1012,20 +962,24 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
   };
 
   const computationColumns = [['code', 'Code'], ['name', 'Computation'], ['category', 'Category'], ['expression', 'Formula'], ['version', 'Version'], ['status', 'Status']];
-  const assignmentColumns = [['type', 'Assignment Type'], ['table', 'Reference Table'], ['computationCode', 'Computation'], ['effectiveDate', 'Effective Date'], ['status', 'Status']];
   const referenceColumns = [['code', 'Code'], ['name', 'Reference Table'], ['category', 'Category'], ['version', 'Version'], ['effectiveDate', 'Effective Date']];
   const historyColumns = [['date', 'Date'], ['item', 'Item'], ['type', 'Type'], ['action', 'Action'], ['version', 'Version'], ['user', 'User'], ['detail', 'Before → after']];
   const historyRows = history.map(item => ({ ...item, detail: (item.changes || []).map(change => `${change.field}: ${change.from || '—'} → ${change.to || '—'}`).join(' · ') }));
 
+  // 11 Dec 2026: Policy Engines is its own card on Services Information › Payroll (real Atlas role access stops at the
+  // Payroll tab, so it cannot be a tab inside Computational Basis). The same component shows it as its own page.
+  if (initialTab === 'policies') return <div className="page-content computational-page">
+    <button className="inline-back" onClick={onBack}><ArrowLeft /> Services Information</button>
+    <div className="page-heading basis-heading"><div><p className="breadcrumb">Company Info / Services Information / Payroll / Policy Engines</p><h1>Policy Engines</h1><p className="page-description">Company rules that sit around the formulas: the approved values you may change, who each rule applies to, its dated versions and a test scenario.</p></div><span className="controlled-badge"><Lock weight="duotone" /> Controlled Hybrid · methods owned by P&amp;A</span></div>
+    <PolicyComputations companyId={companyId} notify={notify} addHistory={addHistory} references={references} onManageHierarchy={() => onOpenService?.('deductionHierarchy')} onOpenService={onOpenService} />
+  </div>;
+
   return <div className="page-content computational-page">
     <button className="inline-back" onClick={onBack}><ArrowLeft /> Services Information</button>
-    <div className="page-heading basis-heading"><div><p className="breadcrumb">Company Info / Services Information / Payroll / Computational Basis</p><h1>Computational Basis</h1><p className="page-description">The formulas P&amp;A assigned to this company, the values each one lets you change, the pipeline assignments, policy engines and versioned reference sources payroll runs with.</p></div><span className="controlled-badge"><Lock weight="duotone" /> Controlled Hybrid · formulas owned by P&amp;A</span></div>
-    <SummaryCards computations={computations} references={references} assignments={assignments} />
+    <div className="page-heading basis-heading"><div><p className="breadcrumb">Company Info / Services Information / Payroll / Computational Basis</p><h1>Computational Basis</h1><p className="page-description">The formulas P&amp;A assigned to this company, the values each one lets you change and the versioned reference sources payroll runs with. A pay item with no formula mapped uses the built-in payroll treatment.</p></div><span className="controlled-badge"><Lock weight="duotone" /> Controlled Hybrid · formulas owned by P&amp;A</span></div>
+    <SummaryCards computations={computations} references={references} companyId={companyId} />
     <div className="basis-tabs" role="tablist">
       <button className={tab === 'computations' ? 'active' : ''} onClick={() => setTab('computations')}>Computations <span>{computations.length}</span></button>
-      <button className={tab === 'assignments' ? 'active' : ''} onClick={() => setTab('assignments')}>Pipeline assignments <span>{assignments.length}</span></button>
-      <button className={tab === 'policies' ? 'active' : ''} onClick={() => setTab('policies')}>Policy engines <span>{policyEngines.length}</span></button>
-      <button className={tab === 'references' ? 'active' : ''} onClick={() => setTab('references')}>Reference sources <span>{references.length}</span></button>
       {isPaAdmin && <button className={tab === 'mapping' ? 'active' : ''} onClick={() => setTab('mapping')}>Computation mapping</button>}
       <button className={tab === 'history' ? 'active' : ''} onClick={() => setTab('history')}>Change history</button>
     </div>
@@ -1033,15 +987,13 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
     {tab === 'computations' && <>
       <div className="config-toolbar basis-toolbar">
         <div className="search-box"><input value={query} onChange={event => setQuery(event.target.value)} placeholder="Search code, computation, or description..." /><MagnifyingGlass /></div>
-        <select className="compact-select" value={category} onChange={event => setCategory(event.target.value)}><option>All categories</option>{[...new Set(computations.map(item => item.category))].map(value => <option key={value}>{value}</option>)}</select>
-        <select className="compact-select" value={status} onChange={event => setStatus(event.target.value)}><option>All statuses</option><option>Active</option><option>Inactive</option></select>
-        <select className="compact-select" value={source} onChange={event => setSource(event.target.value)}><option>All scopes</option>{FORMULA_SCOPES.map(scope => <option key={scope}>{scope}</option>)}</select>
+        <FilterControl criteria={computationCriteria} filters={computationFilters} setFilters={setComputationFilters} />
         <div className="toolbar-spacer" />
         <div className="basis-toolbar-actions">
           <ReportMenu onCsv={() => { exportCsv('atlas-computational-basis.csv', filteredComputations, computationColumns); notify({ type: 'success', message: 'Computational Basis CSV report downloaded.' }); }} onPdf={() => { printReport('Atlas Computational Basis', filteredComputations, computationColumns); notify({ type: 'success', message: 'Computational Basis print report prepared.' }); }} /></div>
       </div>
       <div className="library-notice"><Lock weight="duotone" /><span>{isPaAdmin
-        ? <><strong>Every formula is authored once, centrally, by P&amp;A.</strong> Add or change a formula — Atlas standard or client-specific — and assign it to companies in Settings › Standard Computation Library. Here you activate or deactivate what is assigned to this company, and only while no payroll transaction is linked to it.</>
+        ? <><strong>Every formula is authored once, centrally, by P&amp;A.</strong> Add or change a formula — Global Standard or client-specific — and assign it to companies in Settings › Standard Computation Library. Here you activate or deactivate what is assigned to this company, and only while no payroll transaction is linked to it.</>
         : <><strong>These are the formulas P&amp;A assigned to your company.</strong> Open one to see its logic and the values you may change. You change an approved value on the pay item that uses the formula, in Services Information. For a new formula or a change in logic, contact P&amp;A — it is handled as an enhancement.</>}</span></div>
 
       {/* Bulk maintenance: filter the register, select what the filter found,
@@ -1091,18 +1043,8 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
       <div className="pagination"><span>Displaying <strong>{visibleComputations.length}</strong> of {filteredComputations.length} {plural(filteredComputations.length, 'computation')}</span><div><button disabled={page === 1} onClick={() => setPage(1)}>«</button><button disabled={page === 1} onClick={() => setPage(value => value - 1)}>‹</button><strong>{page}</strong><span>of {pages}</span><button disabled={page === pages} onClick={() => setPage(value => value + 1)}>›</button><button disabled={page === pages} onClick={() => setPage(pages)}>»</button></div></div>
     </>}
 
-    {tab === 'assignments' && <>
-      <div className="config-toolbar basis-toolbar"><div className="workspace-copy"><h2>Pipeline computation assignments</h2><p>The formula each pipeline computation applies — statutory contributions, withholding tax, take-home protection and the retirement benefit. Everything with a Services Information configuration sets its formula and its applicability there instead. P&amp;A sets these during onboarding.</p></div><div className="toolbar-spacer" />{isPaAdmin && <button className="button primary" onClick={() => setAssignmentEditing(null)}><Plus /> Add assignment</button>}<ReportMenu onCsv={() => exportCsv('atlas-computation-assignments.csv', assignments, assignmentColumns)} onPdf={() => printReport('Atlas Computation Assignments', assignments, assignmentColumns)} /></div>
-      <div className="table-card config-table-card"><table className="config-table"><thead><tr><th>Assignment type</th><th>Reference table</th><th>Basis of computation</th><th>Effective date</th><th>Status</th><th>Action</th></tr></thead><tbody>
-        {assignments.map(item => <tr key={item.id}><td>{item.type}</td><td>{item.table}</td><td><strong>{item.computationCode}</strong><small className="block-caption">{computations.find(record => record.code === item.computationCode)?.name}</small></td><td>{item.effectiveDate || '—'}</td><td><span className={`status-pill ${item.status.toLowerCase()}`}>{item.status}</span></td><td><div className="row-actions always">{isPaAdmin
-          ? <button onClick={() => setAssignmentEditing(item)} aria-label="Edit assignment"><PencilSimple /></button>
-          : <span className="row-lock" title="Pipeline assignments are set by P&A."><Lock weight="duotone" /></span>}</div></td></tr>)}
-      </tbody></table></div>
-    </>}
 
-    {tab === 'policies' && <PolicyComputations companyId={companyId} notify={notify} addHistory={addHistory} references={references} onManageHierarchy={() => setTab('references')} onOpenService={onOpenService} />}
-
-    {tab === 'references' && <>
+    {false && tab === 'references' && <>
       <div className="config-toolbar basis-toolbar"><div className="workspace-copy"><h2>Formula reference sources</h2><p>Maintain formula reference sources. Every published version is kept, so payroll resolves the values that were effective on its payout date. Statutory contribution versions are linked here but managed in Settings.</p></div><div className="toolbar-spacer" /><ReportMenu onCsv={() => exportCsv('atlas-reference-tables.csv', references.map(item => ({ ...item, enabled: item.enabled ? 'Enabled' : 'Disabled' })), [...referenceColumns, ['enabled', 'Company Status']])} onPdf={() => printReport('Atlas Reference Tables', references.map(item => ({ ...item, enabled: item.enabled ? 'Enabled' : 'Disabled' })), [...referenceColumns, ['enabled', 'Company Status']])} /></div>
       {uploadTarget && <ImportDialog historyKey={`computational-basis-reference:${uploadTarget.id}`} onImport={uploadReferenceVersion} onClose={() => setUploadTarget(null)} />}
       <div className="reference-grid">{references.map(item => {
@@ -1137,14 +1079,12 @@ export function ComputationalBasis({ companyId, onBack, onOpenStatutory, onOpenS
       whereUsedRows={whereUsed(viewing.code, {
         library: computations,
         payItems: payItemsUsing(viewing.code, [{ companyId, displayName: 'This company' }]),
-        assignments: assignments.map(item => ({ ...item, companyName: 'This company' })),
         companies: [{ companyId, displayName: 'This company' }],
         applicability: readApplicability(),
         transactions: usageOf(viewing.code, usage).transactions || [],
       })}
       onClose={() => setViewing(null)}
     />}
-    {isPaAdmin && assignmentEditing !== undefined && <AssignmentModal record={assignmentEditing} computations={computations} references={references} onClose={() => setAssignmentEditing(undefined)} onSave={saveAssignment} />}
     {referenceEditing && <ReferenceEditor table={referenceEditing} valuesOnly={!isPaAdmin} onClose={() => setReferenceEditing(null)} onSave={saveReference} onExport={table => exportCsv(`${table.code.toLowerCase()}-${table.version}.csv`, table.entries, [['key', 'Key'], ['value', 'Value'], ['note', 'Note']])} />}
     {referenceHistory && <ReferenceVersions reference={referenceHistory} onClose={() => setReferenceHistory(null)} />}
   </div>;

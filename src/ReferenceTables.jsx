@@ -35,7 +35,7 @@ import { MWE_LOCALITY_COLUMNS, MWE_LOCALITY_ROWS, MWE_NO_CLASSIFICATION } from '
 import { readFirstSheet } from './excelRead.js';
 import { ImportDialog } from './ImportDialog';
 import { formatUsDate } from './textFormat.js';
-import { DE_MINIMIS_BENEFIT_NAMES, deMinimisBenefitUsage, renameDeMinimisBenefit } from './deMinimisBenefits.js';
+import { readDeMinimisBenefits } from './deMinimisBenefits.js';
 
 const groups = [
   { id: 'generic', label: 'Generic Information', description: 'Shared reference values maintained by P&A Administration.' },
@@ -49,7 +49,8 @@ const PAGE_SIZE_OPTIONS = [10, 25, 50];
 /** Tables that no longer exist; a copy saved in the browser is not brought back. */
 // The Bonus Hierarchy tables moved to Services Information › Payroll › Bonus Hierarchy.
 // De Minimis Ceiling was a second copy of the thresholds; they are kept only in Core > Statutory Tables > De Minimis.
-const RETIRED_TABLES = new Set(['exchange-rates', 'bonus-hierarchies', 'bonus-ceiling-order', 'de-minimis-ceilings']);
+// 10 Dec 2026: De Minimis Benefit moved to Core > Statutory Tables > De Minimis (Benefits tab), beside the thresholds.
+const RETIRED_TABLES = new Set(['exchange-rates', 'bonus-hierarchies', 'bonus-ceiling-order', 'de-minimis-ceilings', 'de-minimis-benefits']);
 
 /**
  * A table may describe its fields beyond the column list: `optional` (not
@@ -84,9 +85,7 @@ const seedTables = [
   // code because Employee Masterfile's Statutory Code dropdown and the payroll bridge read it.
   { id: 'statutory-name', group: 'generic', scope: 'generic', atlas: true, name: 'Statutory Name', description: 'Government agencies used for contributions, taxes, loans, and remittances.', mode: 'list', columns: [['name', 'Statutory Name']], fields: { name: { label: 'Name', maxLength: 100, hint: 'Maximum 100 characters.', placeholder: 'Input name' } }, rows: tableRows([{ code: 'BIR', name: 'Bureau of Internal Revenue' }, { code: 'SSS', name: 'Social Security System' }, { code: 'PHIC', name: 'PhilHealth' }, { code: 'HDMF', name: 'Home Development Mutual Fund' }]) },
   { id: 'multi-currency-activity', group: 'generic', scope: 'generic', name: 'Multi-Currency Activity', description: 'Activities that may be processed in a currency other than the company base currency.', columns: [['code', 'Activity Code'], ['name', 'Activity'], ['status', 'Status']], rows: tableRows([{ code: 'PAYROLL', name: 'Payroll Processing' }, { code: 'REIMBURSEMENT', name: 'Employee Reimbursement' }, { code: 'DISBURSEMENT', name: 'Payroll Disbursement' }, { code: 'BILLING', name: 'Client Billing' }]) },
-  // Aligned to Atlas 23 Nov 2026: names only. 26 Nov 2026: heading 'De Minimis Benefit' and duplicate message 'Name already exists' as in Atlas. Before: Benefit Code, Benefit Name, Classification, Status. The ceilings stay
-  // in the mockup's De Minimis Ceiling setup (Statutory Tables > De Minimis and the De Minimis Ceiling table), unchanged.
-  { id: 'de-minimis-benefits', group: 'generic', scope: 'generic', atlas: true, name: 'De Minimis Benefit', description: 'Shared benefit names used by the effective De Minimis statutory table.', mode: 'list', columns: [['name', 'De Minimis Benefit']], fields: { name: { label: 'Name', maxLength: 100, hint: 'Maximum 100 characters.', placeholder: 'Input name' } }, rows: listRows(DE_MINIMIS_BENEFIT_NAMES) },
+  // 10 Dec 2026: the De Minimis Benefit table moved to Core > Statutory Tables > De Minimis (see RETIRED_TABLES).
   { id: 'civil-status', group: 'generic', scope: 'generic', name: 'Civil Status', description: 'Civil status values used in employee personal details.', mode: 'list', columns: [['name', 'Civil Status']], rows: listRows(['Single', 'Married', 'Divorced', 'Separated', 'Widowed']) },
   { id: 'countries', group: 'generic', scope: 'generic', name: 'Country', description: 'ISO-aligned country values for addresses and employee origin.', columns: [['code', 'Country Code'], ['name', 'Country Name'], ['status', 'Status']], rows: tableRows([{ code: 'PH', name: 'Philippines', status: 'Active' }, { code: 'SG', name: 'Singapore', status: 'Active' }, { code: 'US', name: 'United States', status: 'Active' }]) },
   { id: 'nationality', group: 'generic', scope: 'generic', name: 'Nationality', description: 'Nationality values shared by employee and compliance records.', mode: 'list', columns: [['name', 'Nationality']], rows: listRows(['Filipino', 'Singaporean', 'American']) },
@@ -191,6 +190,8 @@ function normaliseTable(table) {
 }
 
 function loadTables() {
+  // Carry the retired De Minimis Benefit table's saved names to the Statutory Table before this store is rewritten without it.
+  readDeMinimisBenefits();
   let saved = [];
   try { saved = JSON.parse(localStorage.getItem('atlas-reference-tables-v4') || localStorage.getItem('atlas-reference-tables-v3') || '[]'); } catch { saved = []; }
   const savedById = new Map(saved.map(table => [table.id, normaliseTable(table)]));
@@ -198,7 +199,7 @@ function loadTables() {
     const old = savedById.get(seed.id);
     if (!old) return seed;
     const rows = old.rows?.length ? normaliseTable({ ...seed, ...old }).rows : seed.rows;
-    return { ...seed, ...old, ...(seed.atlas ? { name: seed.name } : {}), group: seed.group, scope: seed.scope, columns: seed.columns, fields: seed.fields, description: seed.description, rows: seed.id === 'currency' ? migrateCurrencyRows(rows) : seed.id === 'de-minimis-benefits' ? [...rows, ...seed.rows.filter(item => !rows.some(row => String(row.name || '').toLowerCase() === item.name.toLowerCase())).map((item, index) => ({ ...item, id: `de-minimis-benefits-annex-${index + 1}` }))] : seed.id === 'bonus-ceilings' ? rows.map(row => ({ ...row, effectiveDate: row.effectiveDate || '2026-01-01', dateCreated: row.dateCreated || '2026-01-01' })) : rows };
+    return { ...seed, ...old, ...(seed.atlas ? { name: seed.name } : {}), group: seed.group, scope: seed.scope, columns: seed.columns, fields: seed.fields, description: seed.description, rows: seed.id === 'currency' ? migrateCurrencyRows(rows) : seed.id === 'bonus-ceilings' ? rows.map(row => ({ ...row, effectiveDate: row.effectiveDate || '2026-01-01', dateCreated: row.dateCreated || '2026-01-01' })) : rows };
   });
   const known = new Set(merged.map(table => table.id));
   return merged.concat(saved.filter(table => !known.has(table.id) && !RETIRED_TABLES.has(table.id)).map(normaliseTable)).map(table => {
@@ -449,8 +450,6 @@ function ReferenceDetail({ table, updateTable, notify }) {
     if (table.fields?.effectiveDate && table.rows.some(row => row.id !== draft.id && (row.status || 'Active') === 'Active' && (draft.status || 'Active') === 'Active' && row.effectiveDate === draft.effectiveDate)) return `Another active ${table.name} already takes effect on ${formatUsDate(draft.effectiveDate)}. Set it Inactive or choose a different Effective Date.`;
     const uniqueKey = table.columns[0][0];
     const duplicate = table.rows.some(row => row.id !== draft.id && String(row[uniqueKey] ?? '').trim().toLowerCase() === String(draft[uniqueKey] ?? '').trim().toLowerCase());
-    // Atlas (Create/UpdateReferenceValidator) says "Name already exists" with no period.
-    if (duplicate && table.id === 'de-minimis-benefits') return 'Name already exists';
     if (duplicate) return `${table.columns.find(([key]) => key === uniqueKey)?.[1] || uniqueKey} already exists.`;
     return '';
   };
@@ -461,10 +460,7 @@ function ReferenceDetail({ table, updateTable, notify }) {
     if (error) return error;
     const next = { ...draft, id: draft.id || `${table.id}-${Date.now()}`, ...(table.scope === 'hybrid' ? { source: table.atlas && !draft.id ? (isClientAdmin ? 'specific' : 'generic') : draft.source || (isAdmin ? 'generic' : 'specific') } : {}) };
     const rows = draft.id ? table.rows.map(row => row.id === draft.id ? next : row) : [...table.rows, next];
-    const renamedFrom = table.id === 'de-minimis-benefits' && draft.id ? table.rows.find(row => row.id === draft.id)?.name : '';
-    const carried = renamedFrom && renamedFrom !== next.name ? renameDeMinimisBenefit(renamedFrom, next.name) : 0;
     updateTable({ ...table, rows });
-    if (carried) notify({ type: 'info', message: `${renamedFrom} is now ${next.name} in the De Minimis threshold versions and the earnings that use it.` });
     setEditing(undefined);
     notify({ type: 'success', message: `${table.name} entry ${draft.id ? 'updated' : 'added'} successfully.` });
     return '';
@@ -537,11 +533,6 @@ function ReferenceDetail({ table, updateTable, notify }) {
     {tab === 'usage' && <section className="reference-info-card"><h2>Used by Atlas</h2><p>This reference table is available to Employee Masterfile forms, company configuration, payroll allocation, statutory processing, and reporting filters. Updates apply to new selections while historical records retain their saved value.</p><div className="reference-usage-grid"><span>Employee Masterfile<strong>Synced</strong></span><span>Company Configuration<strong>Synced</strong></span><span>Payroll and Reports<strong>Synced</strong></span></div></section>}
     {tab === 'history' && <section className="reference-info-card"><h2>Audit Log</h2><div className="reference-audit-row"><span>10 Aug 2026 · John Doe</span><strong>Reference table reviewed</strong></div><div className="reference-audit-row"><span>09 Aug 2026 · System migration</span><strong>{table.rows.length} values loaded</strong></div></section>}
     {editing !== undefined && <EntryModal table={table} record={editing || null} isAdmin={isAdmin} onClose={() => setEditing(undefined)} onSave={save} />}{deleting && <DeleteModal table={table} record={deleting} onClose={() => setDeleting(null)} onDelete={() => {
-      if (table.id === 'de-minimis-benefits') {
-        const usage = deMinimisBenefitUsage(deleting.name);
-        const where = [...usage.versions.map(code => `threshold version ${code}`), ...usage.earnings.map(name => `the earning ${name}`)];
-        if (where.length) { setDeleting(null); notify({ type: 'error', message: `${deleting.name} is used by ${where.join(', ')}, so it cannot be deleted.` }); return; }
-      }
       const holder = table.id === 'currency' ? currencyInUse(deleting.code) : null;
       if (holder) { setDeleting(null); notify({ type: 'error', message: `${deleting.code} is used by ${holder}, so it cannot be deleted. Set it to Inactive instead.` }); return; }
       updateTable({ ...table, rows: table.rows.filter(item => item.id !== deleting.id) }); setDeleting(null); notify({ type: 'success', message: `${table.name} entry deleted.` }); }} />}

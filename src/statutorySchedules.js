@@ -18,6 +18,31 @@
 const number = value => Number(value || 0);
 const round2 = value => Number((Number(value) || 0).toFixed(2));
 
+/** De Minimis Threshold Unit: a peso amount, or a percentage of the daily minimum wage of the employee's region. */
+export const DM_UNIT_AMOUNT = 'Amount';
+export const DM_UNIT_PERCENT = '% of Minimum Wage';
+/** Days: the Unused Leave Conversion row, the statutory non-taxable days of converted leave a year (linked 10 Dec 2026). */
+export const DM_UNIT_DAYS = 'Days';
+export const DE_MINIMIS_UNITS = Object.freeze([DM_UNIT_AMOUNT, DM_UNIT_PERCENT, DM_UNIT_DAYS]);
+export const DM_LEAVE_CODE = 'DM-LEAVE';
+export const DM_LEAVE_NAME = 'Unused Leave Conversion';
+/** RR 11-2018: 10 days; Annex A from 2026: 12 days. */
+const leaveDaysFor = year => (Number(year) >= 2026 ? 12 : 10);
+// 14 Dec 2026 (client): Annual, Semi-Annual, Monthly, Daily. Rows saved with the earlier names are renamed on load;
+// Per Payroll, which is no longer offered, becomes Monthly.
+export const DE_MINIMIS_FREQUENCIES = Object.freeze(['Annual', 'Semi-Annual', 'Monthly', 'Daily']);
+const DE_MINIMIS_OLD_FREQUENCIES = Object.freeze({ 'Per Semester': 'Semi-Annual', 'Per Day': 'Daily', 'Per Payroll': 'Monthly' });
+export const deMinimisFrequency = value => DE_MINIMIS_OLD_FREQUENCIES[value] || value;
+/** The half of the year a date or yyyy-mm falls in: "2026-H1" (January to June) or "2026-H2". */
+export const semesterOf = date => { const text = String(date || ''); return `${text.slice(0, 4)}-H${Number(text.slice(5, 7)) <= 6 ? 1 : 2}`; };
+/** How a ceiling reads on screen: "₱2,500.00", or "30%" of the minimum wage. */
+export function deMinimisCeilingText(rule) {
+  if (!rule) return '';
+  if (rule.unit === DM_UNIT_PERCENT) return `${Number(rule.ceiling || 0)}% of minimum wage`;
+  if (rule.unit === DM_UNIT_DAYS) return `${Number(rule.ceiling || 0)} days`;
+  return `₱${Number(rule.ceiling || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
 /** Atlas's Unit options for PhilHealth and Pag-IBIG brackets. */
 export const UNIT_PERCENTAGE = 'Percentage (%)';
 export const UNIT_AMOUNT = 'Amount (\u20b1)';
@@ -95,9 +120,11 @@ export const agencyDefinitions = {
   },
   deMinimis: {
     name: 'De Minimis Benefits', short: 'De Minimis', prefix: 'DMN',
-    // Benefit Name is picked from Reference Table > De Minimis Benefits (the threshold screen supplies the list).
-    fields: [['benefitCode', 'Benefit Code', 'text'], ['benefitName', 'Benefit Name', 'select', []], ['ceiling', 'Non-Taxable Ceiling'], ['frequency', 'Ceiling Frequency', 'select', ['Per Payroll', 'Monthly', 'Annual']], ['excessTreatment', 'Excess Treatment', 'select', ['Reclassify as Taxable', 'Stop Payment', 'Allow with Warning']]],
-    columns: [['benefitCode', 'Benefit Code'], ['benefitName', 'Benefit Name'], ['ceiling', 'Ceiling'], ['frequency', 'Frequency'], ['excessTreatment', 'Excess Treatment']],
+    // Benefit Name is typed on the row (10 Dec 2026): the threshold version is the list of benefits. It was a
+    // reference table, then a Benefits tab, earlier the same day.
+    fields: [['benefitCode', 'Benefit Code', 'text'], ['benefitName', 'Benefit Name', 'text'], ['thresholdUnit', 'Threshold Unit', 'select', DE_MINIMIS_UNITS], ['ceiling', 'Non-Taxable Ceiling'], ['frequency', 'Ceiling Frequency', 'select', DE_MINIMIS_FREQUENCIES]],
+    // The excess over a ceiling is always taxable, so there is no Excess Treatment (removed 10 Dec 2026).
+    columns: [['benefitCode', 'Benefit Code'], ['benefitName', 'Benefit Name'], ['thresholdUnit', 'Unit'], ['ceiling', 'Ceiling'], ['frequency', 'Frequency']],
   },
 };
 
@@ -207,25 +234,66 @@ function annualRows() {
 }
 
 /**
- * De Minimis ceilings. 2025 keeps the RR 11-2018 figures; from 2026 the ceilings follow
- * Annex A (effective 15 days after 22 December 2025). The frequency is the ceiling's own
- * frequency, which is what `deMinimisSplit` compares year-to-date usage against, so the
- * monthly and per-semester amounts of the annex are shown as their annual totals.
+ * De Minimis ceilings. 2025 keeps the RR 11-2018 figures as annual totals; from 2026 the
+ * ceilings follow Annex A (effective 15 days after 22 December 2025) as the annex states
+ * them: rice and laundry a month, medical cash a semester, meals 30% of the minimum wage a day.
  */
+export const DE_MINIMIS_2026_ANNEX = Object.freeze({
+  'DM-RICE': [2500, 'Monthly'], 'DM-MED': [2000, 'Semi-Annual'], 'DM-LAUNDRY': [400, 'Monthly'], 'DM-MEAL': [30, 'Daily', DM_UNIT_PERCENT],
+});
+/** The 2026 ceilings the mock-up seeded before 10 Dec 2026 (all Annual), so an untouched stored 2026 version can be brought to the annex. */
+export const DE_MINIMIS_2026_OLD_SEED = Object.freeze({ 'DM-RICE': 30000, 'DM-MED': 4000, 'DM-LAUNDRY': 4800, 'DM-MEAL': 30000 });
 function deMinimisRows(year = 2026) {
   const later = Number(year) >= 2026;
   const rows = [
-    ['DM-RICE', 'Rice Subsidy', later ? 30000 : 24000],
+    ['DM-RICE', 'Rice Subsidy', later ? 2500 : 24000],
     ['DM-UNIFORM', 'Uniform and Clothing Allowance', later ? 8000 : 7000],
-    ['DM-MED', 'Medical Cash Allowance to Dependents', later ? 4000 : 3000],
-    ['DM-LAUNDRY', 'Laundry Allowance', later ? 4800 : 3600],
-    ['DM-MEAL', 'Meal Allowance (overtime / night shift)', 30000],
+    ['DM-MED', 'Medical Cash Allowance to Dependents', later ? 2000 : 3000],
+    ['DM-LAUNDRY', 'Laundry Allowance', later ? 400 : 3600],
+    ['DM-MEAL', 'Meal Allowance (overtime / night shift)', later ? 30 : 30000],
     ['DM-ACHIEVE', 'Employee Achievement Award', later ? 12000 : 10000],
     ['DM-GIFT', 'Christmas and Anniversary Gifts', later ? 6000 : 5000],
     ['DM-MEDICAL', 'Actual Medical Assistance', later ? 12000 : 10000],
     ...(later ? [['DM-CBA', 'CBA and Productivity Incentive Schemes', 12000]] : []),
+    [DM_LEAVE_CODE, DM_LEAVE_NAME, leaveDaysFor(year)],
   ];
-  return rows.map(([benefitCode, benefitName, ceiling], index) => ({ id: index + 1, benefitCode, benefitName, ceiling, frequency: 'Annual', excessTreatment: 'Reclassify as Taxable' }));
+  return rows.map(([benefitCode, benefitName, ceiling], index) => {
+    const [, frequency = 'Annual', thresholdUnit = benefitCode === DM_LEAVE_CODE ? DM_UNIT_DAYS : DM_UNIT_AMOUNT] = (later && DE_MINIMIS_2026_ANNEX[benefitCode]) || [];
+    return { id: index + 1, benefitCode, benefitName, thresholdUnit, ceiling, frequency };
+  });
+}
+
+/**
+ * A De Minimis version saved before the leave threshold was linked (10 Dec 2026) gets the Unused Leave Conversion
+ * row: 10 days before 2026 (RR 11-2018), 12 days from 2026 (Annex A).
+ */
+export function withLeaveRow(version) {
+  const rows = version?.rows || [];
+  if (!version || rows.some(row => row.benefitCode === DM_LEAVE_CODE || row.benefitName === DM_LEAVE_NAME)) return version;
+  const id = Math.max(0, ...rows.map(row => Number(row.id) || 0)) + 1;
+  return { ...version, rows: [...rows, { id, benefitCode: DM_LEAVE_CODE, benefitName: DM_LEAVE_NAME, thresholdUnit: DM_UNIT_DAYS, ceiling: leaveDaysFor(String(version.effectiveDate).slice(0, 4)), frequency: 'Annual' }] };
+}
+
+/** The statutory non-taxable leave days of a version (its Unused Leave Conversion row), or null without one. */
+export function deMinimisLeaveDays(version) {
+  const row = (withLeaveRow(version)?.rows || []).find(item => item.benefitCode === DM_LEAVE_CODE || item.benefitName === DM_LEAVE_NAME);
+  return row ? Number(row.ceiling) || 0 : null;
+}
+
+/**
+ * A De Minimis row saved before 10 Dec 2026: it becomes an Amount row and loses Excess Treatment. In a
+ * version from 2026 on, a row still holding the old seeded annual total takes the Annex A ceiling.
+ */
+export function migrateDeMinimisRow(row, effectiveDate = '') {
+  const { excessTreatment, ...rest } = row || {};
+  const next = rest.frequency ? { ...rest, frequency: deMinimisFrequency(rest.frequency) } : rest;
+  const untouched = !next.thresholdUnit && String(effectiveDate).slice(0, 4) >= '2026' && (next.frequency || 'Annual') === 'Annual'
+    && DE_MINIMIS_2026_OLD_SEED[next.benefitCode] !== undefined && Number(next.ceiling) === DE_MINIMIS_2026_OLD_SEED[next.benefitCode];
+  if (untouched) {
+    const [ceiling, frequency, unit = DM_UNIT_AMOUNT] = DE_MINIMIS_2026_ANNEX[next.benefitCode];
+    return { ...next, thresholdUnit: unit, ceiling, frequency };
+  }
+  return { ...next, thresholdUnit: DE_MINIMIS_UNITS.includes(next.thresholdUnit) ? next.thresholdUnit : DM_UNIT_AMOUNT };
 }
 
 function expandedRows() {
@@ -303,7 +371,9 @@ export function seedStatutoryData() {
 
 /** The version in force on `asOf`: latest Active version effective on or before it. */
 export function effectiveVersionIn(data = {}, agency, asOf = new Date().toISOString().slice(0, 10)) {
-  const versions = (data[agency] || []).filter(item => item.status === 'Active');
+  // A version with a Hold Date (De Minimis, 14 Dec 2026) counts as Inactive for a payroll dated on or after it, so the
+  // payroll date is checked against both its Effective Date and its Hold Date.
+  const versions = (data[agency] || []).filter(item => item.status === 'Active' && !(item.holdDate && String(asOf) >= String(item.holdDate)));
   if (!versions.length) return null;
   const sorted = [...versions].sort((a, b) => String(b.effectiveDate).localeCompare(String(a.effectiveDate)));
   // Atlas: no Active version on or before the date means no table, not the earliest one.
@@ -396,22 +466,34 @@ export function graduatedTax(version, taxable, frequency = 'Monthly') {
 
 /** De Minimis ceilings keyed by benefit name, from a resolved version. */
 export function deMinimisRules(version) {
-  return (version?.rows || []).map(row => ({
+  return (withLeaveRow(version)?.rows || []).map(saved => migrateDeMinimisRow(saved, version.effectiveDate)).map(row => ({
     code: row.benefitCode, name: row.benefitName, ceiling: number(row.ceiling),
-    frequency: row.frequency || 'Annual', excessTreatment: row.excessTreatment || 'Reclassify as Taxable',
+    frequency: row.frequency || 'Annual', unit: [DM_UNIT_PERCENT, DM_UNIT_DAYS].includes(row.thresholdUnit) ? row.thresholdUnit : DM_UNIT_AMOUNT,
   }));
 }
 
 /**
- * Splits a De Minimis benefit against its ceiling and the amount of that
- * ceiling already used year to date; the excess is reclassified as taxable
- * unless the benefit says otherwise.
+ * The peso ceiling of a rule for one payroll. An Amount ceiling is its own amount; a % of Minimum Wage
+ * ceiling is that percent of the daily minimum wage, and with Per Day it is times the days in the payroll.
+ * An Amount ceiling Per Day is also times the days. Without a minimum wage a % ceiling is 0.
  */
-export function splitDeMinimis(version, benefitName, amount, usedToDate = 0) {
+export function deMinimisPesoCeiling(rule, { minimumWage = 0, days = 0 } = {}) {
+  if (!rule) return null;
+  const base = rule.unit === DM_UNIT_PERCENT ? number(rule.ceiling) / 100 * number(minimumWage) : number(rule.ceiling);
+  return round2(deMinimisFrequency(rule.frequency) === 'Daily' ? base * number(days) : base);
+}
+
+/**
+ * Splits a De Minimis benefit against its ceiling and the amount of that ceiling already used in the
+ * ceiling's period (the excess is always taxable). `options` gives the daily minimum wage and the days
+ * for a % of Minimum Wage or Per Day ceiling.
+ */
+export function splitDeMinimis(version, benefitName, amount, usedToDate = 0, options = {}) {
   const rule = deMinimisRules(version).find(row => row.name === benefitName || row.code === benefitName);
   const value = number(amount);
   if (!rule) return { nonTaxable: value, taxable: 0, ceiling: null, remaining: null, rule: null };
-  const remaining = Math.max(0, rule.ceiling - number(usedToDate));
+  const ceiling = deMinimisPesoCeiling(rule, options);
+  const remaining = Math.max(0, ceiling - number(usedToDate));
   const nonTaxable = Math.min(value, remaining);
-  return { nonTaxable: round2(nonTaxable), taxable: round2(Math.max(0, value - nonTaxable)), ceiling: rule.ceiling, remaining: round2(remaining), rule };
+  return { nonTaxable: round2(nonTaxable), taxable: round2(Math.max(0, value - nonTaxable)), ceiling, remaining: round2(remaining), rule };
 }
